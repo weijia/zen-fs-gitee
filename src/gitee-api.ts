@@ -488,11 +488,16 @@ export class GiteeAPI {
 			// 复检必须与上面的 DELETE 用同一分支（currentBranch），并且直接走
 			// request（quiet404），不经任何上层内容缓存，否则并发删除/缓存滞后
 			// 会把“已不存在”误判成“仍存在”再抛出原始 400。
-			const stillExists = await this.request(
+			// 注意 Gitee 用 **200 + `[]`** 表示路径不存在（不是 404），所以复检结果
+			// 必须看响应体：数组响应 = 目录或不存在，都不能算"文件仍在"。
+			// 早期版本直接 `.then(() => true)`，把 `[]` 当成存在，导致每次清理孤儿
+			// sidecar 都把 400 抛出来（表现就是同步面板一直挂着 400 最后错误）。
+			const probe = await this.request(
 				`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${this.currentBranch}`,
 				undefined,
 				{ quiet404: true },
-			).then(() => true).catch(() => false);
+			).catch(() => null);
+			const stillExists = !!probe && !Array.isArray(probe);
 			if (!stillExists) return;
 			throw err;
 		}
