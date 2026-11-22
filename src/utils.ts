@@ -222,8 +222,12 @@ export function shouldDeleteSidecar(sidecarPath: string, allDataPaths: ReadonlyS
 	if (!dataPath) return false; // not a sidecar — this IS a data file
 	const dataBase = baseNameOf(dataPath);
 	// Nested sidecar (`x.json.mtime.mtime`, `x.json.version.version`) — never legit.
-	// NOTE: `x.json.version.mtime` is NOT nested: it is the mtime of the `.version`
-	// file, which is a real repo file and gets its own orphan check below.
 	if (dataBase.endsWith('.mtime.mtime') || dataBase.endsWith('.version.version')) return true;
+	// `.version` files carry the content hash the sync engine relies on; they must
+	// never be pruned on a heuristic (a momentarily missing data file would cost a
+	// full re-read). Only `.mtime` sidecars follow the orphan rule below.
+	// NOTE: `x.json.version.mtime` is the mtime of the `.version` file — a real
+	// repo file — so it is kept whenever `x.json.version` exists.
+	if (!base.endsWith('.mtime')) return false;
 	return !allDataPaths.has(dataPath);
 }

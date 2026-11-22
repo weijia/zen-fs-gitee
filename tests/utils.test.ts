@@ -214,8 +214,8 @@ describe('utils', () => {
 		it('删除判定：主文件不存在 -> 删（点目录下也一样）', () => {
 			const paths = new Set(['.meta/backends/gitee.json']);
 			expect(shouldDeleteSidecar('.meta/backends/gone.json.mtime', paths)).toBe(true);
-			expect(shouldDeleteSidecar('.meta/backends/gone.json.version', paths)).toBe(true);
-			// gitee.json 还在，它的 .version 要保留；但缺失的 remote-storage.json.version 就删
+			// `.version` 保存内容哈希，绝不按启发式删除（缺数据文件也只是暂态）
+			expect(shouldDeleteSidecar('.meta/backends/gone.json.version', paths)).toBe(false);
 			expect(shouldDeleteSidecar('.meta/backends/gitee.json.version', paths)).toBe(false);
 			expect(shouldDeleteSidecar('.config/app-data-groups/golf/remote-storage.json.version.mtime', paths)).toBe(true);
 			expect(shouldDeleteSidecar('golf/data/a.json.mtime', paths)).toBe(true);
