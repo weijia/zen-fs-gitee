@@ -26,7 +26,7 @@ function diagLog(...args: unknown[]): void {
   }
 }
 import type { GiteeOptions } from './types.js';
-import { mtimePathFor, sidecarToDataPath, shaHash, apiPath, isMetadataSidecarToDelete, isKeepPlaceholderSidecar, bytesEqual } from './utils.js';
+import { mtimePathFor, sidecarToDataPath, shaHash, apiPath, isMetadataSidecarToDelete, isKeepPlaceholderSidecar, baseNameOf, sidecarDataPathAny, shouldDeleteSidecar, bytesEqual } from './utils.js';
 
 /** TTL (ms) for the negative cache of "path has no .mtime sidecar" — avoids 404 storms. */
 const NO_SIDECAR_TTL_MS = 10 * 60 * 1000;
@@ -1226,54 +1226,38 @@ export class GiteeFS extends IndexFS {
 				snapshot.set(e.relPath, { path: e.relPath, size: e.size, mtimeMs: e.mtimeMs });
 			}
 
-			// Dynamic cleanup: delete metadata sidecars. Detection reuses this tree,
-			// so no extra API call. Best-effort; failures are logged and ignored.
+			// Dynamic cleanup: delete only garbage metadata, never a live sidecar.
 			//
-			// Two distinct deletion families (OR, never AND — see
-			// isMetadataSidecarToDelete):
-			//  - suffix-style `.mtime`   → deleted only when orphaned (data file
-			//                              gone), via sidecarToDataPath mapping.
-			//  - single-dot `.name.mtime` / `.name.version` sidecars AND any
-			//    `..`-prefixed file (`..name`, `..name.mtime`, ...) → deleted
-			//    UNCONDITIONALLY (all of them), per request (stale hidden metadata).
+			// A sidecar may be deleted ONLY when its data file is absent. `.mtime`
+			// is what the sync engine uses for change detection (and for zen-fs-config's
+			// tombstone "re-created" check), so deleting-then-recreating it on every
+			// mount rewrites mtime to "now" and makes an already-deleted path look
+			// re-created. `..`-prefixed files are legacy temp leftovers: always delete.
+			// Best-effort; failures are logged and ignored.
 			const allDataPaths = new Set<string>();
-			const suffixSidecars: { path: string; sha: string }[] = [];
-			const metadataSidecars: { path: string; sha: string }[] = [];
 			for (const item of tree) {
 				if (item.type === 'tree') continue;
-				if (isMetadataSidecarToDelete(item.path)) {
-					metadataSidecars.push({ path: item.path, sha: item.sha });
-				} else if (isKeepPlaceholderSidecar(item.path)) {
-					// `<dir>/.keep.mtime` must always go: `.keep` is hidden, so its
-					// sidecar is invisible to the normal orphaned-sidecar logic.
-					metadataSidecars.push({ path: item.path, sha: item.sha });
-				} else {
-					const dataPath = sidecarToDataPath(item.path);
-					if (dataPath) suffixSidecars.push({ path: item.path, sha: item.sha });
-					else allDataPaths.add(item.path);
-				}
+				// `.version` files count as data: `x.json.version.mtime` must be judged
+				// against the existing `x.json.version`, and `.version` is itself only
+				// an orphan when `x.json` is gone (handled by shouldDeleteSidecar).
+				if (sidecarToDataPath(item.path)) continue; // `*.mtime` sidecar, not a data file
+				if (baseNameOf(item.path).startsWith('..')) continue;
+				allDataPaths.add(item.path);
 			}
-			// Suffix-style `.mtime` sidecars.
-			for (const sc of suffixSidecars) {
-				const dataPath = sidecarToDataPath(sc.path)!;
-				const orphaned = sc.path.endsWith('.mtime.mtime') || !allDataPaths.has(dataPath);
-				if (!orphaned) continue;
-				const full = '/' + sc.path;
-				log.warn(`createSnapshot: pruning orphaned mtime sidecar ${full}`);
+			for (const item of tree) {
+				if (item.type === 'tree') continue;
+				if (!shouldDeleteSidecar(item.path, allDataPaths)) continue;
+				const full = '/' + item.path;
+				const isDoubleDot = baseNameOf(item.path).startsWith('..');
+				const nested = /\.[^/]*\.(mtime|version)$/.test(item.path);
+				const reason = isDoubleDot
+					? 'Delete stale dotfile'
+					: nested
+						? 'Prune nested sidecar'
+						: 'Prune orphaned sidecar';
+				log.warn(`createSnapshot: ${reason.toLowerCase()} ${full}`);
 				if (typeof this.api.deleteFile === 'function') {
-					void this.api.deleteFile(full, sc.sha, `Prune orphaned mtime sidecar ${full}`)
-						.then(() => { this.shaCache.delete(full); this._deleteSha(full); })
-						.catch((e) => log.warn(`createSnapshot: failed to prune ${full}:`, e));
-				}
-			}
-			// Single-dot `.version`/`.mtime` sidecars AND any `..`-prefixed file
-			// (collected above via isMetadataSidecarToDelete). Per request: delete
-			// ALL of them unconditionally — they are stale hidden metadata.
-			for (const sc of metadataSidecars) {
-				const full = '/' + sc.path;
-				log.warn(`createSnapshot: deleting stale dotfile ${full}`);
-				if (typeof this.api.deleteFile === 'function') {
-					void this.api.deleteFile(full, sc.sha, `Delete stale dotfile ${full}`)
+					void this.api.deleteFile(full, item.sha, `${reason} ${full}`)
 						.then(() => { this.shaCache.delete(full); this._deleteSha(full); })
 						.catch((e) => log.warn(`createSnapshot: failed to delete ${full}:`, e));
 				}
@@ -1508,30 +1492,41 @@ export class GiteeFS extends IndexFS {
 			}
 
 			/**
-			* Delete stale hidden metadata files in the Gitee repo, unconditionally:
-			*  - single-dot `.version`/`.mtime` sidecars (`.name.mtime` / `.name.version`)
-			*  - any `..`-prefixed file (`..name`, `..name.mtime`, ...)
-			* Detection is OR, never AND (see {@link isMetadataSidecarToDelete}).
-			* Returns the number of files removed. Safe to call at any time; each
-			* deletion is best-effort.
+			* Delete garbage metadata files in the Gitee repo. Unlike the old
+			* "delete every dot-named sidecar" behaviour, a sidecar is removed
+			* ONLY when its data file is missing:
+			*  - `..`-prefixed file                    → always (legacy temp leftover)
+			*  - `*.mtime` / `*.version` with no data  → orphaned sidecar, delete
+			*  - `*.mtime` / `*.version` with data     → KEEP (it carries the real
+			*    mtime; deleting and recreating it would rewrite mtime to "now" and
+			*    make tombstoned paths look re-created to zen-fs-config)
+			* See {@link shouldDeleteSidecar}. Returns the number of files removed.
+			* Safe to call at any time; each deletion is best-effort.
 			*
-			* NOTE: `init()` and `createSnapshot()` already delete these sidecars on
-			* the fly during normal operation; this method forces an explicit,
-			* on-demand full cleanup (e.g. from a maintenance task).
+			* NOTE: `createSnapshot()` prunes orphans on the fly during normal sync;
+			* this method forces an explicit, on-demand cleanup (e.g. from a
+			* maintenance task or a remount).
 			*/
 			async deleteMetadataSidecars(root: string = '/', preloadedTree?: GiteeTreeItem[]): Promise<number> {
 			const normalizedRoot = root === '/' ? '' : root.replace(/^\/+|\/+$/g, '');
 			// Reuse the tree already fetched by init()/createSnapshot() when
 			// available so we don't burn an extra getTree API call on every mount.
 			const tree = preloadedTree ?? (await this.api.getTree(true));
+			const allDataPaths = new Set<string>();
+			for (const item of tree) {
+				if (item.type === 'tree') continue;
+				if (sidecarToDataPath(item.path)) continue; // `*.mtime` only; `.version` is data
+				if (baseNameOf(item.path).startsWith('..')) continue;
+				allDataPaths.add(item.path);
+			}
 			let removed = 0;
 			for (const item of tree) {
 				if (item.type === 'tree') continue;
 				if (normalizedRoot && item.path !== normalizedRoot && !item.path.startsWith(normalizedRoot + '/')) continue;
-				if (!isMetadataSidecarToDelete(item.path) && !isKeepPlaceholderSidecar(item.path)) continue;
+				if (!shouldDeleteSidecar(item.path, allDataPaths)) continue;
 				const full = '/' + item.path;
 				try {
-					await this.api.deleteFile(full, item.sha, `Delete dot-meta sidecar ${full}`);
+					await this.api.deleteFile(full, item.sha, `Prune stale sidecar ${full}`);
 					this.shaCache.delete(full);
 					this._deleteSha(full);
 					removed++;

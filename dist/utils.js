@@ -162,4 +162,60 @@ export function isKeepPlaceholderSidecar(nameOrPath) {
     const base = slash >= 0 ? nameOrPath.slice(slash + 1) : nameOrPath;
     return base === '.keep.mtime';
 }
+/**
+ * Basename of a repo-relative path (or of a bare filename).
+ */
+export function baseNameOf(pathOrName) {
+    const slash = pathOrName.lastIndexOf('/');
+    return slash >= 0 ? pathOrName.slice(slash + 1) : pathOrName;
+}
+/**
+ * Reverse map for ANY metadata sidecar, regardless of location:
+ * `documents/note.json.mtime`   → `documents/note.json`
+ * `documents/.note.json.mtime`  → `documents/.note.json`
+ * `.meta/backends/x.json.version` → `.meta/backends/x.json`
+ * Returns null when the path is not a sidecar.
+ */
+export function sidecarDataPathAny(sidecarPath) {
+    const slash = sidecarPath.lastIndexOf('/');
+    const dir = slash >= 0 ? sidecarPath.slice(0, slash + 1) : '';
+    const fileName = slash >= 0 ? sidecarPath.slice(slash + 1) : sidecarPath;
+    for (const suffix of DOT_META_SUFFIXES) {
+        if (!fileName.endsWith(suffix))
+            continue;
+        const dataFilename = fileName.slice(0, -suffix.length);
+        if (dataFilename === '')
+            return null; // e.g. `.mtime` has no filename
+        return `${dir}${dataFilename}`;
+    }
+    return null;
+}
+/**
+ * Whether a repo file should be deleted as metadata garbage.
+ *
+ * The rule is `data file missing`, not `name starts with a dot`:
+ *  - any `..`-prefixed file                  → always delete (legacy temp file)
+ *  - `*.mtime` / `*.version` whose data file → delete only when the data file
+ *    is absent from `allDataPaths` (repo-relative paths, no leading slash).
+ *    Nested sidecars (`x.json.mtime.mtime`) count as orphaned.
+ *  - everything else                         → keep
+ *
+ * Path-based on purpose: a sidecar living in `.meta/` or `.config/` is still a
+ * valid sidecar and must survive as long as its data file exists.
+ */
+export function shouldDeleteSidecar(sidecarPath, allDataPaths) {
+    const base = baseNameOf(sidecarPath);
+    if (base.startsWith('..'))
+        return true;
+    const dataPath = sidecarDataPathAny(sidecarPath);
+    if (!dataPath)
+        return false; // not a sidecar — this IS a data file
+    const dataBase = baseNameOf(dataPath);
+    // Nested sidecar (`x.json.mtime.mtime`, `x.json.version.version`) — never legit.
+    // NOTE: `x.json.version.mtime` is NOT nested: it is the mtime of the `.version`
+    // file, which is a real repo file and gets its own orphan check below.
+    if (dataBase.endsWith('.mtime.mtime') || dataBase.endsWith('.version.version'))
+        return true;
+    return !allDataPaths.has(dataPath);
+}
 //# sourceMappingURL=utils.js.map

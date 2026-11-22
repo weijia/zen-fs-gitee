@@ -23,6 +23,13 @@ function verboseLog(...args) {
     }
 }
 /**
+ * Back-off (ms) before retrying a POST that Gitee rejected with 400 while the
+ * path was confirmed absent remotely. Gitee's create endpoint briefly rejects a
+ * path right after its own delete commit (read-side cache lag); one or two
+ * short retries let the commit become visible without touching other files.
+ */
+const CREATE_RETRY_DELAYS_MS = [200, 600];
+/**
  * Gitee API v5 wrapper.
  *
  * Only the Contents API (POST/PUT/DELETE /repos/{owner}/{repo}/contents/{path})
@@ -264,8 +271,17 @@ export class GiteeAPI {
     // -----------------------------------------------------------------------
     // Contents API (GET / POST / PUT / DELETE — all supported by Gitee)
     // -----------------------------------------------------------------------
-    async getContents(path) {
-        return this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${this.currentBranch}`);
+    /**
+     * Read a path through the Contents API.
+     *
+     * Gitee answers **200 with an empty array** for a path that does not exist
+     * (it does not return 404 like GitHub). A path that exists as a file is a
+     * single object carrying `sha`; a directory is an array of entries. Callers
+     * that need "does this file exist" must therefore treat an array as
+     * "not a file" — see {@link getFileSha}.
+     */
+    async getContents(path, branch = this.currentBranch) {
+        return this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${branch}`);
     }
     /**
      * Read a raw file. `quiet404` marks an existence probe (e.g. an `.mtime`
@@ -284,15 +300,16 @@ export class GiteeAPI {
         if (content.length === 0) {
             content = new TextEncoder().encode('\n');
         }
+        const postCreate = () => this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.currentBranch}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                content: encodeBase64(content),
+                message,
+            }),
+        });
         try {
-            const data = await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.currentBranch}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    content: encodeBase64(content),
-                    message,
-                }),
-            });
+            const data = await postCreate();
             return data?.content?.sha || '';
         }
         catch (err) {
@@ -303,6 +320,35 @@ export class GiteeAPI {
             if (status === 404) {
                 throw new Error(`Gitee 仓库 ${this.owner}/${this.repo} 无法写入：分支 '${this.currentBranch}' 不存在或仓库为空`
                     + '（自动初始化未完成，请查看同步日志中的初始化错误）');
+            }
+            // Gitee 对 POST 创建“已存在路径”返回 400（中文措辞“文件名已存在”/
+            // “文件新建失败”）。本地 shaCache 是冷的（例如刚被 sidecar 清理删掉，
+            // 或其它设备/实例已先写过该路径）时，写 sidecar/元数据必然走 POST。
+            // 这里先取远端 sha，存在则改走 PUT 更新，避免把 400 抛给同步/激活流程。
+            if (status === 400) {
+                const existingSha = await this.getFileSha(path);
+                if (existingSha) {
+                    verboseLog(`createFile: ${path} already exists remotely, retrying as PUT update`);
+                    return this.updateFile(path, content, existingSha, message);
+                }
+                // 路径确认不存在（Gitee 用 200 + `[]` 表示，getFileSha 已归一为 null）：
+                // 400 只可能是 Gitee 刚处理完删除 / 读侧缓存滞后的误报。此时 PUT 无从
+                // 下手（没有 sha），用短退避重试 POST；仍失败才把原始 400 抛出。
+                let lastError = err;
+                for (const delayMs of CREATE_RETRY_DELAYS_MS) {
+                    await new Promise((resolve) => setTimeout(resolve, delayMs));
+                    try {
+                        const data = await postCreate();
+                        verboseLog(`createFile: ${path} created on retry after ${delayMs}ms (400 on first attempt)`);
+                        return data?.content?.sha || '';
+                    }
+                    catch (retryErr) {
+                        lastError = retryErr;
+                        if (GiteeAPI.httpStatus(retryErr) !== 400)
+                            throw retryErr;
+                    }
+                }
+                throw lastError;
             }
             throw err;
         }
@@ -355,7 +401,7 @@ export class GiteeAPI {
      */
     async deleteFile(path, sha, message) {
         try {
-            await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.branch}`, {
+            await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.currentBranch}`, {
                 method: 'DELETE',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -384,7 +430,15 @@ export class GiteeAPI {
             // Gitee 对删除“已不存在的文件”返回 400（中文措辞“文件新建失败”）。
             // 目标文件既然已不在远端，删除即达成目的——视为成功，避免
             // createSnapshot 清理孤儿 sidecar / 处理 tombstone 时每次都被误报为失败。
-            const stillExists = await this.getContents(path).then(() => true).catch(() => false);
+            // 复检必须与上面的 DELETE 用同一分支（currentBranch），并且直接走
+            // request（quiet404），不经任何上层内容缓存，否则并发删除/缓存滞后
+            // 会把“已不存在”误判成“仍存在”再抛出原始 400。
+            // 注意 Gitee 用 **200 + `[]`** 表示路径不存在（不是 404），所以复检结果
+            // 必须看响应体：数组响应 = 目录或不存在，都不能算"文件仍在"。
+            // 早期版本直接 `.then(() => true)`，把 `[]` 当成存在，导致每次清理孤儿
+            // sidecar 都把 400 抛出来（表现就是同步面板一直挂着 400 最后错误）。
+            const probe = await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${this.currentBranch}`, undefined, { quiet404: true }).catch(() => null);
+            const stillExists = !!probe && !Array.isArray(probe);
             if (!stillExists)
                 return;
             throw err;
@@ -392,10 +446,17 @@ export class GiteeAPI {
     }
     /**
      * Get the current blob SHA of a file via the Contents API (GET).
+     *
+     * Returns `null` when the path is missing. Gitee signals "missing" with
+     * **200 + `[]`** (not 404), so an array response must be treated as
+     * "no file here" — otherwise `data?.sha` is `undefined` and a caller such
+     * as {@link createFile}'s 400 fallback cannot tell "exists" from "gone".
      */
-    async getFileSha(path) {
+    async getFileSha(path, branch = this.currentBranch) {
         try {
-            const data = await this.getContents(path);
+            const data = await this.getContents(path, branch);
+            if (Array.isArray(data))
+                return null; // 目录，或 Gitee 用 `[]` 表示的“不存在”
             return data?.sha || null;
         }
         catch {

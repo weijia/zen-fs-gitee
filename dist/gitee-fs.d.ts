@@ -129,6 +129,13 @@ export declare class GiteeFS extends IndexFS {
     /** Write/update the `.mtime` sidecar for a file (sync, queued). */
     private writeMtimeSidecarSync;
     /**
+     * 预热 shaCache：写入 sidecar / 元数据前，如果本地没有该路径的 blob SHA，
+     * 先向远端探测一次。冷缓存（例如刚被 sidecar 清理删掉、进程重启、或其它
+     * 设备先写过该路径）下直接 POST 会被 Gitee 以 400「文件名已存在」拒绝；
+     * 预热后可稳定走 PUT，不把一次无谓失败升级为后端错误状态。
+     */
+    private ensureSha;
+    /**
      * Override base `writeFile` so an optional `{ mtime }` option is forwarded
      * to `write()` and persisted in the `.mtime` sidecar. This is what makes
      * cross-backend mtime preservation actually take effect when the sync
@@ -263,16 +270,20 @@ export declare class GiteeFS extends IndexFS {
     */
     pruneOrphanedMtimeSidecars(root?: string): Promise<number>;
     /**
-    * Delete stale hidden metadata files in the Gitee repo, unconditionally:
-    *  - single-dot `.version`/`.mtime` sidecars (`.name.mtime` / `.name.version`)
-    *  - any `..`-prefixed file (`..name`, `..name.mtime`, ...)
-    * Detection is OR, never AND (see {@link isMetadataSidecarToDelete}).
-    * Returns the number of files removed. Safe to call at any time; each
-    * deletion is best-effort.
+    * Delete garbage metadata files in the Gitee repo. Unlike the old
+    * "delete every dot-named sidecar" behaviour, a sidecar is removed
+    * ONLY when its data file is missing:
+    *  - `..`-prefixed file                    → always (legacy temp leftover)
+    *  - `*.mtime` / `*.version` with no data  → orphaned sidecar, delete
+    *  - `*.mtime` / `*.version` with data     → KEEP (it carries the real
+    *    mtime; deleting and recreating it would rewrite mtime to "now" and
+    *    make tombstoned paths look re-created to zen-fs-config)
+    * See {@link shouldDeleteSidecar}. Returns the number of files removed.
+    * Safe to call at any time; each deletion is best-effort.
     *
-    * NOTE: `init()` and `createSnapshot()` already delete these sidecars on
-    * the fly during normal operation; this method forces an explicit,
-    * on-demand full cleanup (e.g. from a maintenance task).
+    * NOTE: `createSnapshot()` prunes orphans on the fly during normal sync;
+    * this method forces an explicit, on-demand cleanup (e.g. from a
+    * maintenance task or a remount).
     */
     deleteMetadataSidecars(root?: string, preloadedTree?: GiteeTreeItem[]): Promise<number>;
     /**

@@ -18595,6 +18595,31 @@ var ZenFSGitee = (() => {
     const base = slash >= 0 ? nameOrPath.slice(slash + 1) : nameOrPath;
     return base === ".keep.mtime";
   }
+  function baseNameOf(pathOrName) {
+    const slash = pathOrName.lastIndexOf("/");
+    return slash >= 0 ? pathOrName.slice(slash + 1) : pathOrName;
+  }
+  function sidecarDataPathAny(sidecarPath) {
+    const slash = sidecarPath.lastIndexOf("/");
+    const dir = slash >= 0 ? sidecarPath.slice(0, slash + 1) : "";
+    const fileName = slash >= 0 ? sidecarPath.slice(slash + 1) : sidecarPath;
+    for (const suffix of DOT_META_SUFFIXES) {
+      if (!fileName.endsWith(suffix)) continue;
+      const dataFilename = fileName.slice(0, -suffix.length);
+      if (dataFilename === "") return null;
+      return `${dir}${dataFilename}`;
+    }
+    return null;
+  }
+  function shouldDeleteSidecar(sidecarPath, allDataPaths) {
+    const base = baseNameOf(sidecarPath);
+    if (base.startsWith("..")) return true;
+    const dataPath = sidecarDataPathAny(sidecarPath);
+    if (!dataPath) return false;
+    const dataBase = baseNameOf(dataPath);
+    if (dataBase.endsWith(".mtime.mtime") || dataBase.endsWith(".version.version")) return true;
+    return !allDataPaths.has(dataPath);
+  }
 
   // node_modules/@richard432/localstorage-logger/dist/index.mjs
   var PREFIX = "debug:";
@@ -18669,6 +18694,7 @@ var ZenFSGitee = (() => {
     } catch {
     }
   }
+  var CREATE_RETRY_DELAYS_MS = [200, 600];
   var GiteeAPI = class _GiteeAPI {
     token;
     owner;
@@ -18890,8 +18916,17 @@ var ZenFSGitee = (() => {
     // -----------------------------------------------------------------------
     // Contents API (GET / POST / PUT / DELETE — all supported by Gitee)
     // -----------------------------------------------------------------------
-    async getContents(path) {
-      return this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${this.currentBranch}`);
+    /**
+     * Read a path through the Contents API.
+     *
+     * Gitee answers **200 with an empty array** for a path that does not exist
+     * (it does not return 404 like GitHub). A path that exists as a file is a
+     * single object carrying `sha`; a directory is an array of entries. Callers
+     * that need "does this file exist" must therefore treat an array as
+     * "not a file" — see {@link getFileSha}.
+     */
+    async getContents(path, branch = this.currentBranch) {
+      return this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${branch}`);
     }
     /**
      * Read a raw file. `quiet404` marks an existence probe (e.g. an `.mtime`
@@ -18914,15 +18949,16 @@ var ZenFSGitee = (() => {
       if (content.length === 0) {
         content = new TextEncoder().encode("\n");
       }
+      const postCreate = () => this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.currentBranch}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: encodeBase64(content),
+          message
+        })
+      });
       try {
-        const data = await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.currentBranch}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            content: encodeBase64(content),
-            message
-          })
-        });
+        const data = await postCreate();
         return data?.content?.sha || "";
       } catch (err2) {
         const status = _GiteeAPI.httpStatus(err2);
@@ -18935,6 +18971,26 @@ var ZenFSGitee = (() => {
           throw new Error(
             `Gitee \u4ED3\u5E93 ${this.owner}/${this.repo} \u65E0\u6CD5\u5199\u5165\uFF1A\u5206\u652F '${this.currentBranch}' \u4E0D\u5B58\u5728\u6216\u4ED3\u5E93\u4E3A\u7A7A\uFF08\u81EA\u52A8\u521D\u59CB\u5316\u672A\u5B8C\u6210\uFF0C\u8BF7\u67E5\u770B\u540C\u6B65\u65E5\u5FD7\u4E2D\u7684\u521D\u59CB\u5316\u9519\u8BEF\uFF09`
           );
+        }
+        if (status === 400) {
+          const existingSha = await this.getFileSha(path);
+          if (existingSha) {
+            verboseLog(`createFile: ${path} already exists remotely, retrying as PUT update`);
+            return this.updateFile(path, content, existingSha, message);
+          }
+          let lastError = err2;
+          for (const delayMs of CREATE_RETRY_DELAYS_MS) {
+            await new Promise((resolve4) => setTimeout(resolve4, delayMs));
+            try {
+              const data = await postCreate();
+              verboseLog(`createFile: ${path} created on retry after ${delayMs}ms (400 on first attempt)`);
+              return data?.content?.sha || "";
+            } catch (retryErr) {
+              lastError = retryErr;
+              if (_GiteeAPI.httpStatus(retryErr) !== 400) throw retryErr;
+            }
+          }
+          throw lastError;
         }
         throw err2;
       }
@@ -18986,7 +19042,7 @@ var ZenFSGitee = (() => {
      */
     async deleteFile(path, sha, message) {
       try {
-        await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.branch}`, {
+        await this.request(`/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?branch=${this.currentBranch}`, {
           method: "DELETE",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -19011,17 +19067,28 @@ var ZenFSGitee = (() => {
             return;
           }
         }
-        const stillExists = await this.getContents(path).then(() => true).catch(() => false);
+        const probe = await this.request(
+          `/repos/${this.owner}/${this.repo}/contents/${apiPath(path)}?ref=${this.currentBranch}`,
+          void 0,
+          { quiet404: true }
+        ).catch(() => null);
+        const stillExists = !!probe && !Array.isArray(probe);
         if (!stillExists) return;
         throw err2;
       }
     }
     /**
      * Get the current blob SHA of a file via the Contents API (GET).
+     *
+     * Returns `null` when the path is missing. Gitee signals "missing" with
+     * **200 + `[]`** (not 404), so an array response must be treated as
+     * "no file here" — otherwise `data?.sha` is `undefined` and a caller such
+     * as {@link createFile}'s 400 fallback cannot tell "exists" from "gone".
      */
-    async getFileSha(path) {
+    async getFileSha(path, branch = this.currentBranch) {
       try {
-        const data = await this.getContents(path);
+        const data = await this.getContents(path, branch);
+        if (Array.isArray(data)) return null;
         return data?.sha || null;
       } catch {
         return null;
@@ -19469,7 +19536,9 @@ var ZenFSGitee = (() => {
       if (inode) {
         inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
       }
-      const sha = this.shaCache.get(path);
+      const baseName = path.slice(path.lastIndexOf("/") + 1);
+      const isMetaPath = isMetadataSidecarToDelete(baseName);
+      const sha = this.shaCache.get(path) ?? (isMetaPath ? await this.ensureSha(path) : void 0);
       if (sha) {
         if (!(previous && bytesEqual(previous, writeContent))) {
           const newSha = await this.api.updateFile(path, writeContent, sha, `Update ${path}`);
@@ -19506,10 +19575,13 @@ var ZenFSGitee = (() => {
         inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
       }
       const sha = this.shaCache.get(path);
+      const baseName = path.slice(path.lastIndexOf("/") + 1);
+      const isMetaPath = isMetadataSidecarToDelete(baseName);
       this._queue(
         (async () => {
           if (sha && previous && bytesEqual(previous, writeContent)) return;
-          const newSha = sha ? await this.api.updateFile(path, writeContent, sha, `Update ${path}`) : await this.api.createFile(path, writeContent, `Create ${path}`);
+          const effectiveSha = sha ?? (isMetaPath ? await this.ensureSha(path) : void 0);
+          const newSha = effectiveSha ? await this.api.updateFile(path, writeContent, effectiveSha, `Update ${path}`) : await this.api.createFile(path, writeContent, `Create ${path}`);
           this.shaCache.set(path, newSha);
           this._persistSha(path, newSha);
         })().catch(() => {
@@ -19528,12 +19600,16 @@ var ZenFSGitee = (() => {
       }
       const sidecarPath = mtimePathFor(path);
       const sidecarContent = new TextEncoder().encode(String(mtimeMs));
-      const existingSidecarSha = this.shaCache.get(sidecarPath);
-      const newSha = existingSidecarSha ? await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`) : await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
-      this.shaCache.set(sidecarPath, newSha);
-      this._persistSha(sidecarPath, newSha);
-      this.contentCache.set(sidecarPath, sidecarContent);
-      this._persistContent(sidecarPath, sidecarContent);
+      const cachedSidecarSha = this.shaCache.get(sidecarPath);
+      const cachedSidecarContent = this.contentCache.get(sidecarPath);
+      if (!(cachedSidecarSha && cachedSidecarContent && bytesEqual(cachedSidecarContent, sidecarContent))) {
+        const existingSidecarSha = cachedSidecarSha ?? await this.ensureSha(sidecarPath);
+        const newSha = existingSidecarSha ? await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`) : await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+        this.shaCache.set(sidecarPath, newSha);
+        this._persistSha(sidecarPath, newSha);
+        this.contentCache.set(sidecarPath, sidecarContent);
+        this._persistContent(sidecarPath, sidecarContent);
+      }
       this.noSidecarCache.delete(path);
       const dataSha = this.shaCache.get(path);
       if (dataSha) {
@@ -19550,9 +19626,16 @@ var ZenFSGitee = (() => {
       }
       const sidecarPath = mtimePathFor(path);
       const sidecarContent = new TextEncoder().encode(String(mtimeMs));
-      const existingSidecarSha = this.shaCache.get(sidecarPath);
       this._queue(
-        (existingSidecarSha ? this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`) : this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`)).then((newSha) => {
+        (async () => {
+          const cachedSidecarSha = this.shaCache.get(sidecarPath);
+          const cachedSidecarContent = this.contentCache.get(sidecarPath);
+          if (cachedSidecarSha && cachedSidecarContent && bytesEqual(cachedSidecarContent, sidecarContent)) {
+            return cachedSidecarSha;
+          }
+          const existingSidecarSha = cachedSidecarSha ?? await this.ensureSha(sidecarPath);
+          return existingSidecarSha ? this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`) : this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+        })().then((newSha) => {
           this.shaCache.set(sidecarPath, newSha);
           this._persistSha(sidecarPath, newSha);
         }).catch(() => {
@@ -19569,6 +19652,23 @@ var ZenFSGitee = (() => {
       }
     }
     // --- WriteFile override (forward { mtime } into the sidecar) ---
+    /**
+     * 预热 shaCache：写入 sidecar / 元数据前，如果本地没有该路径的 blob SHA，
+     * 先向远端探测一次。冷缓存（例如刚被 sidecar 清理删掉、进程重启、或其它
+     * 设备先写过该路径）下直接 POST 会被 Gitee 以 400「文件名已存在」拒绝；
+     * 预热后可稳定走 PUT，不把一次无谓失败升级为后端错误状态。
+     */
+    async ensureSha(path) {
+      const cached = this.shaCache.get(path);
+      if (cached) return cached;
+      const sha = await this.api.getFileSha(path).catch(() => null);
+      if (sha) {
+        this.shaCache.set(path, sha);
+        this._persistSha(path, sha);
+        return sha;
+      }
+      return void 0;
+    }
     /**
      * Override base `writeFile` so an optional `{ mtime }` option is forwarded
      * to `write()` and persisted in the `.mtime` sidecar. This is what makes
@@ -19712,16 +19812,20 @@ var ZenFSGitee = (() => {
       }
       if (sidecarToDataPath(path) === null) {
         const existingSidecarSha = this.shaCache.get(sidecarPath);
-        let newSidecarSha;
-        if (existingSidecarSha) {
-          newSidecarSha = await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`);
-        } else {
-          newSidecarSha = await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+        const cachedSidecarContent = this.contentCache.get(sidecarPath);
+        const sidecarUnchanged = !!(existingSidecarSha && cachedSidecarContent && bytesEqual(cachedSidecarContent, sidecarContent));
+        if (!sidecarUnchanged) {
+          let newSidecarSha;
+          if (existingSidecarSha) {
+            newSidecarSha = await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`);
+          } else {
+            newSidecarSha = await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+          }
+          this.contentCache.set(sidecarPath, sidecarContent);
+          this._persistContent(sidecarPath, sidecarContent);
+          this.shaCache.set(sidecarPath, newSidecarSha);
+          this._persistSha(sidecarPath, newSidecarSha);
         }
-        this.contentCache.set(sidecarPath, sidecarContent);
-        this._persistContent(sidecarPath, sidecarContent);
-        this.shaCache.set(sidecarPath, newSidecarSha);
-        this._persistSha(sidecarPath, newSidecarSha);
       } else {
         log3.warn(`writeFileWithMtime: refusing to write nested mtime sidecar for ${path} (already a .mtime sidecar)`);
       }
@@ -19894,38 +19998,22 @@ var ZenFSGitee = (() => {
           snapshot.set(e.relPath, { path: e.relPath, size: e.size, mtimeMs: e.mtimeMs });
         }
         const allDataPaths = /* @__PURE__ */ new Set();
-        const suffixSidecars = [];
-        const metadataSidecars = [];
         for (const item of tree) {
           if (item.type === "tree") continue;
-          if (isMetadataSidecarToDelete(item.path)) {
-            metadataSidecars.push({ path: item.path, sha: item.sha });
-          } else if (isKeepPlaceholderSidecar(item.path)) {
-            metadataSidecars.push({ path: item.path, sha: item.sha });
-          } else {
-            const dataPath = sidecarToDataPath(item.path);
-            if (dataPath) suffixSidecars.push({ path: item.path, sha: item.sha });
-            else allDataPaths.add(item.path);
-          }
+          if (sidecarToDataPath(item.path)) continue;
+          if (baseNameOf(item.path).startsWith("..")) continue;
+          allDataPaths.add(item.path);
         }
-        for (const sc of suffixSidecars) {
-          const dataPath = sidecarToDataPath(sc.path);
-          const orphaned = sc.path.endsWith(".mtime.mtime") || !allDataPaths.has(dataPath);
-          if (!orphaned) continue;
-          const full = "/" + sc.path;
-          log3.warn(`createSnapshot: pruning orphaned mtime sidecar ${full}`);
+        for (const item of tree) {
+          if (item.type === "tree") continue;
+          if (!shouldDeleteSidecar(item.path, allDataPaths)) continue;
+          const full = "/" + item.path;
+          const isDoubleDot = baseNameOf(item.path).startsWith("..");
+          const nested = /\.[^/]*\.(mtime|version)$/.test(item.path);
+          const reason = isDoubleDot ? "Delete stale dotfile" : nested ? "Prune nested sidecar" : "Prune orphaned sidecar";
+          log3.warn(`createSnapshot: ${reason.toLowerCase()} ${full}`);
           if (typeof this.api.deleteFile === "function") {
-            void this.api.deleteFile(full, sc.sha, `Prune orphaned mtime sidecar ${full}`).then(() => {
-              this.shaCache.delete(full);
-              this._deleteSha(full);
-            }).catch((e) => log3.warn(`createSnapshot: failed to prune ${full}:`, e));
-          }
-        }
-        for (const sc of metadataSidecars) {
-          const full = "/" + sc.path;
-          log3.warn(`createSnapshot: deleting stale dotfile ${full}`);
-          if (typeof this.api.deleteFile === "function") {
-            void this.api.deleteFile(full, sc.sha, `Delete stale dotfile ${full}`).then(() => {
+            void this.api.deleteFile(full, item.sha, `${reason} ${full}`).then(() => {
               this.shaCache.delete(full);
               this._deleteSha(full);
             }).catch((e) => log3.warn(`createSnapshot: failed to delete ${full}:`, e));
@@ -20110,28 +20198,39 @@ var ZenFSGitee = (() => {
       return removed;
     }
     /**
-    * Delete stale hidden metadata files in the Gitee repo, unconditionally:
-    *  - single-dot `.version`/`.mtime` sidecars (`.name.mtime` / `.name.version`)
-    *  - any `..`-prefixed file (`..name`, `..name.mtime`, ...)
-    * Detection is OR, never AND (see {@link isMetadataSidecarToDelete}).
-    * Returns the number of files removed. Safe to call at any time; each
-    * deletion is best-effort.
+    * Delete garbage metadata files in the Gitee repo. Unlike the old
+    * "delete every dot-named sidecar" behaviour, a sidecar is removed
+    * ONLY when its data file is missing:
+    *  - `..`-prefixed file                    → always (legacy temp leftover)
+    *  - `*.mtime` / `*.version` with no data  → orphaned sidecar, delete
+    *  - `*.mtime` / `*.version` with data     → KEEP (it carries the real
+    *    mtime; deleting and recreating it would rewrite mtime to "now" and
+    *    make tombstoned paths look re-created to zen-fs-config)
+    * See {@link shouldDeleteSidecar}. Returns the number of files removed.
+    * Safe to call at any time; each deletion is best-effort.
     *
-    * NOTE: `init()` and `createSnapshot()` already delete these sidecars on
-    * the fly during normal operation; this method forces an explicit,
-    * on-demand full cleanup (e.g. from a maintenance task).
+    * NOTE: `createSnapshot()` prunes orphans on the fly during normal sync;
+    * this method forces an explicit, on-demand cleanup (e.g. from a
+    * maintenance task or a remount).
     */
     async deleteMetadataSidecars(root = "/", preloadedTree) {
       const normalizedRoot = root === "/" ? "" : root.replace(/^\/+|\/+$/g, "");
       const tree = preloadedTree ?? await this.api.getTree(true);
+      const allDataPaths = /* @__PURE__ */ new Set();
+      for (const item of tree) {
+        if (item.type === "tree") continue;
+        if (sidecarToDataPath(item.path)) continue;
+        if (baseNameOf(item.path).startsWith("..")) continue;
+        allDataPaths.add(item.path);
+      }
       let removed = 0;
       for (const item of tree) {
         if (item.type === "tree") continue;
         if (normalizedRoot && item.path !== normalizedRoot && !item.path.startsWith(normalizedRoot + "/")) continue;
-        if (!isMetadataSidecarToDelete(item.path) && !isKeepPlaceholderSidecar(item.path)) continue;
+        if (!shouldDeleteSidecar(item.path, allDataPaths)) continue;
         const full = "/" + item.path;
         try {
-          await this.api.deleteFile(full, item.sha, `Delete dot-meta sidecar ${full}`);
+          await this.api.deleteFile(full, item.sha, `Prune stale sidecar ${full}`);
           this.shaCache.delete(full);
           this._deleteSha(full);
           removed++;

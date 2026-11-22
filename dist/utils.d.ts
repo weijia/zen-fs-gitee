@@ -87,4 +87,30 @@ export declare function isMetadataSidecarToDelete(name: string): boolean;
  * `app_data/.keep.mtime`), not basenames.
  */
 export declare function isKeepPlaceholderSidecar(nameOrPath: string): boolean;
+/**
+ * Basename of a repo-relative path (or of a bare filename).
+ */
+export declare function baseNameOf(pathOrName: string): string;
+/**
+ * Reverse map for ANY metadata sidecar, regardless of location:
+ * `documents/note.json.mtime`   → `documents/note.json`
+ * `documents/.note.json.mtime`  → `documents/.note.json`
+ * `.meta/backends/x.json.version` → `.meta/backends/x.json`
+ * Returns null when the path is not a sidecar.
+ */
+export declare function sidecarDataPathAny(sidecarPath: string): string | null;
+/**
+ * Whether a repo file should be deleted as metadata garbage.
+ *
+ * The rule is `data file missing`, not `name starts with a dot`:
+ *  - any `..`-prefixed file                  → always delete (legacy temp file)
+ *  - `*.mtime` / `*.version` whose data file → delete only when the data file
+ *    is absent from `allDataPaths` (repo-relative paths, no leading slash).
+ *    Nested sidecars (`x.json.mtime.mtime`) count as orphaned.
+ *  - everything else                         → keep
+ *
+ * Path-based on purpose: a sidecar living in `.meta/` or `.config/` is still a
+ * valid sidecar and must survive as long as its data file exists.
+ */
+export declare function shouldDeleteSidecar(sidecarPath: string, allDataPaths: ReadonlySet<string>): boolean;
 //# sourceMappingURL=utils.d.ts.map

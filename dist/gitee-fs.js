@@ -26,7 +26,7 @@ function diagLog(...args) {
         /* ignore */
     }
 }
-import { mtimePathFor, sidecarToDataPath, shaHash, isMetadataSidecarToDelete, isKeepPlaceholderSidecar, bytesEqual } from './utils.js';
+import { mtimePathFor, sidecarToDataPath, shaHash, isMetadataSidecarToDelete, isKeepPlaceholderSidecar, baseNameOf, shouldDeleteSidecar, bytesEqual } from './utils.js';
 /** TTL (ms) for the negative cache of "path has no .mtime sidecar" — avoids 404 storms. */
 const NO_SIDECAR_TTL_MS = 10 * 60 * 1000;
 /**
@@ -476,7 +476,11 @@ export class GiteeFS extends IndexFS {
         if (inode) {
             inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
         }
-        const sha = this.shaCache.get(path);
+        const baseName = path.slice(path.lastIndexOf('/') + 1);
+        const isMetaPath = isMetadataSidecarToDelete(baseName);
+        // 写 sidecar / 元数据前先预热 shaCache：冷缓存下对远端已存在的路径
+        // 必然走 POST，会被 Gitee 以 400「文件名已存在」拒绝。预热后可稳定走 PUT。
+        const sha = this.shaCache.get(path) ?? (isMetaPath ? await this.ensureSha(path) : undefined);
         if (sha) {
             // Content unchanged (only mtime differs) → skip re-writing the data
             // file so we don't create a pointless commit. The sidecar below
@@ -531,14 +535,18 @@ export class GiteeFS extends IndexFS {
             inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
         }
         const sha = this.shaCache.get(path);
+        const baseName = path.slice(path.lastIndexOf('/') + 1);
+        const isMetaPath = isMetadataSidecarToDelete(baseName);
         this._queue((async () => {
             // Content unchanged (only mtime differs) → skip the data-file API
             // write entirely (no pointless commit). Compare against `previous`
             // (the cached remote content), not the freshly-merged buffer. See DESIGN.md §4.
             if (sha && previous && bytesEqual(previous, writeContent))
                 return;
-            const newSha = sha
-                ? await this.api.updateFile(path, writeContent, sha, `Update ${path}`)
+            // 元数据路径在冷缓存下先探测远端 sha，避免 POST 撞上已存在文件。
+            const effectiveSha = sha ?? (isMetaPath ? await this.ensureSha(path) : undefined);
+            const newSha = effectiveSha
+                ? await this.api.updateFile(path, writeContent, effectiveSha, `Update ${path}`)
                 : await this.api.createFile(path, writeContent, `Create ${path}`);
             this.shaCache.set(path, newSha);
             this._persistSha(path, newSha);
@@ -565,14 +573,20 @@ export class GiteeFS extends IndexFS {
         }
         const sidecarPath = mtimePathFor(path);
         const sidecarContent = new TextEncoder().encode(String(mtimeMs));
-        const existingSidecarSha = this.shaCache.get(sidecarPath);
-        const newSha = existingSidecarSha
-            ? await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`)
-            : await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
-        this.shaCache.set(sidecarPath, newSha);
-        this._persistSha(sidecarPath, newSha);
-        this.contentCache.set(sidecarPath, sidecarContent);
-        this._persistContent(sidecarPath, sidecarContent);
+        const cachedSidecarSha = this.shaCache.get(sidecarPath);
+        const cachedSidecarContent = this.contentCache.get(sidecarPath);
+        // 幂等：远端 sidecar 内容与本次相同 → 零写入。否则每轮同步都会为同一个
+        // mtime 产生一次内容相同的 commit（history 里 create/delete 交替的根源之一）。
+        if (!(cachedSidecarSha && cachedSidecarContent && bytesEqual(cachedSidecarContent, sidecarContent))) {
+            const existingSidecarSha = cachedSidecarSha ?? await this.ensureSha(sidecarPath);
+            const newSha = existingSidecarSha
+                ? await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`)
+                : await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+            this.shaCache.set(sidecarPath, newSha);
+            this._persistSha(sidecarPath, newSha);
+            this.contentCache.set(sidecarPath, sidecarContent);
+            this._persistContent(sidecarPath, sidecarContent);
+        }
         // Refresh the *data file's* mtime cache so the next stat() immediately
         // sees the real mtime instead of an ever-changing commit time (which
         // re-triggers MTIME NORMALIZE). writeMtimeSidecar() bypasses the index,
@@ -597,10 +611,19 @@ export class GiteeFS extends IndexFS {
         }
         const sidecarPath = mtimePathFor(path);
         const sidecarContent = new TextEncoder().encode(String(mtimeMs));
-        const existingSidecarSha = this.shaCache.get(sidecarPath);
-        this._queue((existingSidecarSha
-            ? this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`)
-            : this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`))
+        this._queue((async () => {
+            // 幂等：远端 sidecar 内容与本次相同 → 零写入（见 writeMtimeSidecar()）。
+            const cachedSidecarSha = this.shaCache.get(sidecarPath);
+            const cachedSidecarContent = this.contentCache.get(sidecarPath);
+            if (cachedSidecarSha && cachedSidecarContent && bytesEqual(cachedSidecarContent, sidecarContent)) {
+                return cachedSidecarSha;
+            }
+            // 冷缓存下先探测远端 sha，避免对已存在的 sidecar 走 POST 撞 400。
+            const existingSidecarSha = cachedSidecarSha ?? await this.ensureSha(sidecarPath);
+            return existingSidecarSha
+                ? this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`)
+                : this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+        })()
             .then((newSha) => {
             this.shaCache.set(sidecarPath, newSha);
             this._persistSha(sidecarPath, newSha);
@@ -621,6 +644,24 @@ export class GiteeFS extends IndexFS {
         }
     }
     // --- WriteFile override (forward { mtime } into the sidecar) ---
+    /**
+     * 预热 shaCache：写入 sidecar / 元数据前，如果本地没有该路径的 blob SHA，
+     * 先向远端探测一次。冷缓存（例如刚被 sidecar 清理删掉、进程重启、或其它
+     * 设备先写过该路径）下直接 POST 会被 Gitee 以 400「文件名已存在」拒绝；
+     * 预热后可稳定走 PUT，不把一次无谓失败升级为后端错误状态。
+     */
+    async ensureSha(path) {
+        const cached = this.shaCache.get(path);
+        if (cached)
+            return cached;
+        const sha = await this.api.getFileSha(path).catch(() => null);
+        if (sha) {
+            this.shaCache.set(path, sha);
+            this._persistSha(path, sha);
+            return sha;
+        }
+        return undefined;
+    }
     /**
      * Override base `writeFile` so an optional `{ mtime }` option is forwarded
      * to `write()` and persisted in the `.mtime` sidecar. This is what makes
@@ -824,17 +865,23 @@ export class GiteeFS extends IndexFS {
         //    create `.file.mtime.mtime`). Mirrors the guard in writeMtimeSidecar().
         if (sidecarToDataPath(path) === null) {
             const existingSidecarSha = this.shaCache.get(sidecarPath);
-            let newSidecarSha;
-            if (existingSidecarSha) {
-                newSidecarSha = await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`);
+            const cachedSidecarContent = this.contentCache.get(sidecarPath);
+            // 幂等：远端 sidecar 已是同一内容 → 零写入（不再产生一次空 commit）。
+            const sidecarUnchanged = !!(existingSidecarSha && cachedSidecarContent
+                && bytesEqual(cachedSidecarContent, sidecarContent));
+            if (!sidecarUnchanged) {
+                let newSidecarSha;
+                if (existingSidecarSha) {
+                    newSidecarSha = await this.api.updateFile(sidecarPath, sidecarContent, existingSidecarSha, `Update sidecar for ${path}`);
+                }
+                else {
+                    newSidecarSha = await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
+                }
+                this.contentCache.set(sidecarPath, sidecarContent);
+                this._persistContent(sidecarPath, sidecarContent);
+                this.shaCache.set(sidecarPath, newSidecarSha);
+                this._persistSha(sidecarPath, newSidecarSha);
             }
-            else {
-                newSidecarSha = await this.api.createFile(sidecarPath, sidecarContent, `Create sidecar for ${path}`);
-            }
-            this.contentCache.set(sidecarPath, sidecarContent);
-            this._persistContent(sidecarPath, sidecarContent);
-            this.shaCache.set(sidecarPath, newSidecarSha);
-            this._persistSha(sidecarPath, newSidecarSha);
         }
         else {
             log.warn(`writeFileWithMtime: refusing to write nested mtime sidecar for ${path} (already a .mtime sidecar)`);
@@ -1053,60 +1100,43 @@ export class GiteeFS extends IndexFS {
             for (const e of snapEntries) {
                 snapshot.set(e.relPath, { path: e.relPath, size: e.size, mtimeMs: e.mtimeMs });
             }
-            // Dynamic cleanup: delete metadata sidecars. Detection reuses this tree,
-            // so no extra API call. Best-effort; failures are logged and ignored.
+            // Dynamic cleanup: delete only garbage metadata, never a live sidecar.
             //
-            // Two distinct deletion families (OR, never AND — see
-            // isMetadataSidecarToDelete):
-            //  - suffix-style `.mtime`   → deleted only when orphaned (data file
-            //                              gone), via sidecarToDataPath mapping.
-            //  - single-dot `.name.mtime` / `.name.version` sidecars AND any
-            //    `..`-prefixed file (`..name`, `..name.mtime`, ...) → deleted
-            //    UNCONDITIONALLY (all of them), per request (stale hidden metadata).
+            // A sidecar may be deleted ONLY when its data file is absent. `.mtime`
+            // is what the sync engine uses for change detection (and for zen-fs-config's
+            // tombstone "re-created" check), so deleting-then-recreating it on every
+            // mount rewrites mtime to "now" and makes an already-deleted path look
+            // re-created. `..`-prefixed files are legacy temp leftovers: always delete.
+            // Best-effort; failures are logged and ignored.
             const allDataPaths = new Set();
-            const suffixSidecars = [];
-            const metadataSidecars = [];
             for (const item of tree) {
                 if (item.type === 'tree')
                     continue;
-                if (isMetadataSidecarToDelete(item.path)) {
-                    metadataSidecars.push({ path: item.path, sha: item.sha });
-                }
-                else if (isKeepPlaceholderSidecar(item.path)) {
-                    // `<dir>/.keep.mtime` must always go: `.keep` is hidden, so its
-                    // sidecar is invisible to the normal orphaned-sidecar logic.
-                    metadataSidecars.push({ path: item.path, sha: item.sha });
-                }
-                else {
-                    const dataPath = sidecarToDataPath(item.path);
-                    if (dataPath)
-                        suffixSidecars.push({ path: item.path, sha: item.sha });
-                    else
-                        allDataPaths.add(item.path);
-                }
-            }
-            // Suffix-style `.mtime` sidecars.
-            for (const sc of suffixSidecars) {
-                const dataPath = sidecarToDataPath(sc.path);
-                const orphaned = sc.path.endsWith('.mtime.mtime') || !allDataPaths.has(dataPath);
-                if (!orphaned)
+                // `.version` files count as data: `x.json.version.mtime` must be judged
+                // against the existing `x.json.version`, and `.version` is itself only
+                // an orphan when `x.json` is gone (handled by shouldDeleteSidecar).
+                if (sidecarToDataPath(item.path))
+                    continue; // `*.mtime` sidecar, not a data file
+                if (baseNameOf(item.path).startsWith('..'))
                     continue;
-                const full = '/' + sc.path;
-                log.warn(`createSnapshot: pruning orphaned mtime sidecar ${full}`);
-                if (typeof this.api.deleteFile === 'function') {
-                    void this.api.deleteFile(full, sc.sha, `Prune orphaned mtime sidecar ${full}`)
-                        .then(() => { this.shaCache.delete(full); this._deleteSha(full); })
-                        .catch((e) => log.warn(`createSnapshot: failed to prune ${full}:`, e));
-                }
+                allDataPaths.add(item.path);
             }
-            // Single-dot `.version`/`.mtime` sidecars AND any `..`-prefixed file
-            // (collected above via isMetadataSidecarToDelete). Per request: delete
-            // ALL of them unconditionally — they are stale hidden metadata.
-            for (const sc of metadataSidecars) {
-                const full = '/' + sc.path;
-                log.warn(`createSnapshot: deleting stale dotfile ${full}`);
+            for (const item of tree) {
+                if (item.type === 'tree')
+                    continue;
+                if (!shouldDeleteSidecar(item.path, allDataPaths))
+                    continue;
+                const full = '/' + item.path;
+                const isDoubleDot = baseNameOf(item.path).startsWith('..');
+                const nested = /\.[^/]*\.(mtime|version)$/.test(item.path);
+                const reason = isDoubleDot
+                    ? 'Delete stale dotfile'
+                    : nested
+                        ? 'Prune nested sidecar'
+                        : 'Prune orphaned sidecar';
+                log.warn(`createSnapshot: ${reason.toLowerCase()} ${full}`);
                 if (typeof this.api.deleteFile === 'function') {
-                    void this.api.deleteFile(full, sc.sha, `Delete stale dotfile ${full}`)
+                    void this.api.deleteFile(full, item.sha, `${reason} ${full}`)
                         .then(() => { this.shaCache.delete(full); this._deleteSha(full); })
                         .catch((e) => log.warn(`createSnapshot: failed to delete ${full}:`, e));
                 }
@@ -1355,33 +1385,47 @@ export class GiteeFS extends IndexFS {
         return removed;
     }
     /**
-    * Delete stale hidden metadata files in the Gitee repo, unconditionally:
-    *  - single-dot `.version`/`.mtime` sidecars (`.name.mtime` / `.name.version`)
-    *  - any `..`-prefixed file (`..name`, `..name.mtime`, ...)
-    * Detection is OR, never AND (see {@link isMetadataSidecarToDelete}).
-    * Returns the number of files removed. Safe to call at any time; each
-    * deletion is best-effort.
+    * Delete garbage metadata files in the Gitee repo. Unlike the old
+    * "delete every dot-named sidecar" behaviour, a sidecar is removed
+    * ONLY when its data file is missing:
+    *  - `..`-prefixed file                    → always (legacy temp leftover)
+    *  - `*.mtime` / `*.version` with no data  → orphaned sidecar, delete
+    *  - `*.mtime` / `*.version` with data     → KEEP (it carries the real
+    *    mtime; deleting and recreating it would rewrite mtime to "now" and
+    *    make tombstoned paths look re-created to zen-fs-config)
+    * See {@link shouldDeleteSidecar}. Returns the number of files removed.
+    * Safe to call at any time; each deletion is best-effort.
     *
-    * NOTE: `init()` and `createSnapshot()` already delete these sidecars on
-    * the fly during normal operation; this method forces an explicit,
-    * on-demand full cleanup (e.g. from a maintenance task).
+    * NOTE: `createSnapshot()` prunes orphans on the fly during normal sync;
+    * this method forces an explicit, on-demand cleanup (e.g. from a
+    * maintenance task or a remount).
     */
     async deleteMetadataSidecars(root = '/', preloadedTree) {
         const normalizedRoot = root === '/' ? '' : root.replace(/^\/+|\/+$/g, '');
         // Reuse the tree already fetched by init()/createSnapshot() when
         // available so we don't burn an extra getTree API call on every mount.
         const tree = preloadedTree ?? (await this.api.getTree(true));
+        const allDataPaths = new Set();
+        for (const item of tree) {
+            if (item.type === 'tree')
+                continue;
+            if (sidecarToDataPath(item.path))
+                continue; // `*.mtime` only; `.version` is data
+            if (baseNameOf(item.path).startsWith('..'))
+                continue;
+            allDataPaths.add(item.path);
+        }
         let removed = 0;
         for (const item of tree) {
             if (item.type === 'tree')
                 continue;
             if (normalizedRoot && item.path !== normalizedRoot && !item.path.startsWith(normalizedRoot + '/'))
                 continue;
-            if (!isMetadataSidecarToDelete(item.path) && !isKeepPlaceholderSidecar(item.path))
+            if (!shouldDeleteSidecar(item.path, allDataPaths))
                 continue;
             const full = '/' + item.path;
             try {
-                await this.api.deleteFile(full, item.sha, `Delete dot-meta sidecar ${full}`);
+                await this.api.deleteFile(full, item.sha, `Prune stale sidecar ${full}`);
                 this.shaCache.delete(full);
                 this._deleteSha(full);
                 removed++;

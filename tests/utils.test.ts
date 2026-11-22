@@ -8,6 +8,11 @@ import {
 	shaHash,
 	sidecarToDataPath,
 	isKeepPlaceholderSidecar,
+	isDotMetaSidecar,
+	isMetadataSidecarToDelete,
+	baseNameOf,
+	sidecarDataPathAny,
+	shouldDeleteSidecar,
 } from '../src/utils.js';
 
 describe('utils', () => {
@@ -164,6 +169,70 @@ describe('utils', () => {
 			expect(isKeepPlaceholderSidecar('/nodes/.keep')).toBe(false);
 			expect(isKeepPlaceholderSidecar('/nodes/x.json.mtime')).toBe(false);
 			expect(isKeepPlaceholderSidecar('/nodes/.keep.mtime.bak')).toBe(false);
+		});
+	});
+
+	// -----------------------------------------------------------------------
+	// 侧车的“隐藏”与“删除”是两件事：
+	//  - 隐藏（索引/快照里不出现）仍按路径判定，isMetadataSidecarToDelete 维持原样；
+	//  - 删除改为“主文件不存在才删”（shouldDeleteSidecar），否则删了又写回会把
+	//    mtime 推到现在，让 zen-fs-config 的墓碑误判“已被重建”。
+	// -----------------------------------------------------------------------
+	describe('侧车判定：隐藏（路径）与删除（孤儿）', () => {
+		it('隐藏判定保持路径语义（点目录下的 .version 也会被隐藏）', () => {
+			expect(isMetadataSidecarToDelete('.meta/backends/gitee.json.mtime')).toBe(true);
+			expect(isMetadataSidecarToDelete('.meta/backends/gitee.json.version')).toBe(true);
+			expect(isMetadataSidecarToDelete('.config/app-data-groups/golf/remote-storage.json.version.mtime')).toBe(true);
+			expect(isDotMetaSidecar('gitee.json.version')).toBe(false);
+		});
+
+		it('baseNameOf / sidecarDataPathAny 能处理点目录下的侧车', () => {
+			expect(baseNameOf('.meta/backends/gitee.json.version')).toBe('gitee.json.version');
+			expect(baseNameOf('gitee.json')).toBe('gitee.json');
+			expect(sidecarDataPathAny('.meta/backends/gitee.json.mtime')).toBe('.meta/backends/gitee.json');
+			expect(sidecarDataPathAny('.meta/backends/gitee.json.version')).toBe('.meta/backends/gitee.json');
+			expect(sidecarDataPathAny('.config/app-data-groups/golf/remote-storage.json.version.mtime')).toBe(
+				'.config/app-data-groups/golf/remote-storage.json.version'
+			);
+			expect(sidecarDataPathAny('.meta/backends/gitee.json')).toBeNull();
+		});
+
+		it('删除判定：主文件存在 -> 保留（点目录下也一样）', () => {
+			const paths = new Set([
+				'.meta/backends/gitee.json',
+				'.config/app-data-groups/golf/remote-storage.json.version',
+				'golf/data/a.json',
+				'golf/.note.json',
+			]);
+			expect(shouldDeleteSidecar('.meta/backends/gitee.json.mtime', paths)).toBe(false);
+			expect(shouldDeleteSidecar('.meta/backends/gitee.json.version', paths)).toBe(false);
+			expect(shouldDeleteSidecar('.config/app-data-groups/golf/remote-storage.json.version.mtime', paths)).toBe(false);
+			expect(shouldDeleteSidecar('golf/data/a.json.mtime', paths)).toBe(false);
+			expect(shouldDeleteSidecar('golf/.note.json.mtime', paths)).toBe(false);
+		});
+
+		it('删除判定：主文件不存在 -> 删（点目录下也一样）', () => {
+			const paths = new Set(['.meta/backends/gitee.json']);
+			expect(shouldDeleteSidecar('.meta/backends/gone.json.mtime', paths)).toBe(true);
+			expect(shouldDeleteSidecar('.meta/backends/gone.json.version', paths)).toBe(true);
+			// gitee.json 还在，它的 .version 要保留；但缺失的 remote-storage.json.version 就删
+			expect(shouldDeleteSidecar('.meta/backends/gitee.json.version', paths)).toBe(false);
+			expect(shouldDeleteSidecar('.config/app-data-groups/golf/remote-storage.json.version.mtime', paths)).toBe(true);
+			expect(shouldDeleteSidecar('golf/data/a.json.mtime', paths)).toBe(true);
+		});
+
+		it('删除判定：.. 临时文件与嵌套侧车一律删（含子目录里的 ..）', () => {
+			const paths = new Set(['golf/data/a.json']);
+			expect(shouldDeleteSidecar('..tmp', paths)).toBe(true);
+			expect(shouldDeleteSidecar('golf/..tmp', paths)).toBe(true);
+			expect(shouldDeleteSidecar('.meta/..tmp', paths)).toBe(true);
+			expect(shouldDeleteSidecar('golf/data/a.json.mtime.mtime', paths)).toBe(true);
+			expect(shouldDeleteSidecar('golf/data/a.json', paths)).toBe(false); // 数据文件本身不动
+		});
+
+		it('.keep.mtime 按 .keep 是否存在判定', () => {
+			expect(shouldDeleteSidecar('nodes/.keep.mtime', new Set(['nodes/.keep']))).toBe(false);
+			expect(shouldDeleteSidecar('nodes/.keep.mtime', new Set())).toBe(true);
 		});
 	});
 });

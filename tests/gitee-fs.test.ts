@@ -113,6 +113,53 @@ describe('GiteeFS', () => {
 			await fs.init();
 			expect(fs.index.has('/')).toBe(true);
 		});
+
+		// 修复后的语义：init() 仍会跑一遍清理，但只删“主文件不存在”的孤儿。
+		// 点目录下的侧车（`.meta/backends/x.json.mtime`）只要 x.json 还在就必须保留，
+		// 否则删了又被写回、mtime 被推到现在，会让 zen-fs-config 的墓碑误判“已被重建”。
+		it('init 不删除点目录下仍然有效的侧车（主文件存在）', async () => {
+			fetchSpy.mockResolvedValueOnce(mockTreeResponse([
+				{ path: '.meta', type: 'tree', sha: 'tree-meta', mode: '040000' },
+				{ path: '.meta/backends', type: 'tree', sha: 'tree-be', mode: '040000' },
+				{ path: '.meta/backends/gitee.json', type: 'blob', sha: 'blob-be', size: 10, mode: '100644' },
+				{ path: '.meta/backends/gitee.json.mtime', type: 'blob', sha: 'blob-be-mt', size: 13, mode: '100644' },
+				{ path: '.meta/backends/gitee.json.version', type: 'blob', sha: 'blob-be-v', size: 40, mode: '100644' },
+				{ path: '.meta/backends/gitee.json.version.mtime', type: 'blob', sha: 'blob-be-vm', size: 13, mode: '100644' },
+				{ path: 'golf', type: 'tree', sha: 'tree-golf', mode: '040000' },
+				{ path: 'golf/a.json', type: 'blob', sha: 'blob-a', size: 5, mode: '100644' },
+				{ path: 'golf/a.json.mtime', type: 'blob', sha: 'blob-a-mt', size: 13, mode: '100644' },
+			]));
+			const del = vi.fn(async () => ({ commit: { sha: 'commit-x' } }));
+			(fs.api as any).deleteFile = del;
+
+			await fs.init();
+			await new Promise((r) => setTimeout(r, 0));
+
+			const deleted = del.mock.calls.map((c) => String(c[0]));
+			expect(deleted.join('|')).toBe('');
+		});
+
+		it('init 仍会删除孤儿侧车和 .. 临时文件', async () => {
+			fetchSpy.mockResolvedValueOnce(mockTreeResponse([
+				{ path: '.meta', type: 'tree', sha: 'tree-meta', mode: '040000' },
+				{ path: '.meta/backends', type: 'tree', sha: 'tree-be', mode: '040000' },
+				// 主文件已不存在 → 孤儿侧车
+				{ path: '.meta/backends/gone.json.mtime', type: 'blob', sha: 'blob-gone-mt', size: 13, mode: '100644' },
+				{ path: 'golf', type: 'tree', sha: 'tree-golf', mode: '040000' },
+				{ path: 'golf/..tmp', type: 'blob', sha: 'blob-tmp', size: 3, mode: '100644' },
+				{ path: 'golf/note.json.mtime.mtime', type: 'blob', sha: 'blob-nested', size: 13, mode: '100644' },
+			]));
+			const del = vi.fn(async () => ({ commit: { sha: 'commit-y' } }));
+			(fs.api as any).deleteFile = del;
+
+			await fs.init();
+			await new Promise((r) => setTimeout(r, 0));
+
+			const deleted = del.mock.calls.map((c) => String(c[0]));
+			expect(deleted).toContain('/.meta/backends/gone.json.mtime');
+			expect(deleted).toContain('/golf/..tmp');
+			expect(deleted).toContain('/golf/note.json.mtime.mtime');
+		});
 	});
 
 	describe('read', () => {

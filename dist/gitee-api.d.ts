@@ -94,7 +94,16 @@ export declare class GiteeAPI {
      * endpoint supported by Gitee.
      */
     createBranch(newBranch: string, fromRef?: string): Promise<void>;
-    getContents(path: string): Promise<GiteeContentItem | GiteeContentItem[]>;
+    /**
+     * Read a path through the Contents API.
+     *
+     * Gitee answers **200 with an empty array** for a path that does not exist
+     * (it does not return 404 like GitHub). A path that exists as a file is a
+     * single object carrying `sha`; a directory is an array of entries. Callers
+     * that need "does this file exist" must therefore treat an array as
+     * "not a file" — see {@link getFileSha}.
+     */
+    getContents(path: string, branch?: string): Promise<GiteeContentItem | GiteeContentItem[]>;
     /**
      * Read a raw file. `quiet404` marks an existence probe (e.g. an `.mtime`
      * sidecar check) where a 404 is an expected answer, not an error to log.
@@ -122,8 +131,13 @@ export declare class GiteeAPI {
     deleteFile(path: string, sha: string, message: string): Promise<void>;
     /**
      * Get the current blob SHA of a file via the Contents API (GET).
+     *
+     * Returns `null` when the path is missing. Gitee signals "missing" with
+     * **200 + `[]`** (not 404), so an array response must be treated as
+     * "no file here" — otherwise `data?.sha` is `undefined` and a caller such
+     * as {@link createFile}'s 400 fallback cannot tell "exists" from "gone".
      */
-    getFileSha(path: string): Promise<string | null>;
+    getFileSha(path: string, branch?: string): Promise<string | null>;
     /**
      * Get the last commit for a specific file path.
      * Returns the committer date as an ISO string.
