@@ -19134,6 +19134,31 @@ var ZenFSGitee = (() => {
 
   // src/gitee-fs.ts
   var log3 = createLogger("GiteeFS");
+  var MTIME_DEBUG_KEY = "debug:mtime:GiteeFS";
+  function mtimeLogEnabled() {
+    try {
+      if (typeof localStorage !== "undefined" && localStorage) {
+        const v = localStorage.getItem(MTIME_DEBUG_KEY);
+        if (v === null) {
+          localStorage.setItem(MTIME_DEBUG_KEY, "0");
+          return false;
+        }
+        return v === "1";
+      }
+    } catch {
+    }
+    try {
+      if (typeof process !== "undefined" && process.env) return process.env.DEBUG_MTIME_GITEEFS === "1";
+    } catch {
+    }
+    return false;
+  }
+  function fmtMT(ms) {
+    return Number.isFinite(ms) ? `${ms}@${new Date(ms).toISOString()}` : String(ms);
+  }
+  function mtimeLog(...args) {
+    if (mtimeLogEnabled()) console.log("[mtime:GiteeFS]", ...args);
+  }
   var GITEEFS_VERBOSE_KEY = "debug:verbose:GiteeFS";
   try {
     if (localStorage.getItem(GITEEFS_VERBOSE_KEY) === null) localStorage.setItem(GITEEFS_VERBOSE_KEY, "0");
@@ -19713,7 +19738,10 @@ var ZenFSGitee = (() => {
       if (this.options.useCommitTimeAsMtime) {
         const commit = await this.api.getLastCommit(path).catch(() => null);
         if (commit) {
+          mtimeLog(`stat RESULT path=${path} source=commit(useCommitTimeAsMtime) mtime=${fmtMT(new Date(commit.date).getTime())}`);
           inode.update({ mtimeMs: new Date(commit.date).getTime() });
+        } else {
+          mtimeLog(`stat RESULT path=${path} source=inode-default(commit-lookup-failed)`);
         }
         return inode;
       }
@@ -19721,13 +19749,15 @@ var ZenFSGitee = (() => {
       if (cached && cached.sha === currentSha) {
         const neg2 = this.noSidecarCache.get(path);
         const negFresh = neg2 !== void 0 && Date.now() - neg2 <= NO_SIDECAR_TTL_MS;
-        console.log("[DIAG-GITEE] stat step1", path, "fromSidecar=", cached.fromSidecar, "noSidecarFresh=", negFresh, "cachedMtime=", cached.lastModified);
+        mtimeLog(`stat step1 cache path=${path} fromSidecar=${cached.fromSidecar} noSidecarFresh=${negFresh} cachedMtime=${fmtMT(new Date(cached.lastModified).getTime())}`);
         if (cached.fromSidecar) {
+          mtimeLog(`stat RESULT path=${path} source=sidecar-cache mtime=${fmtMT(new Date(cached.lastModified).getTime())}`);
           inode.update({ mtimeMs: new Date(cached.lastModified).getTime() });
           return inode;
         }
         const neg3 = this.noSidecarCache.get(path);
         if (neg3 !== void 0 && Date.now() - neg3 <= NO_SIDECAR_TTL_MS) {
+          mtimeLog(`stat RESULT path=${path} source=commit-cache(no-sidecar) mtime=${fmtMT(new Date(cached.lastModified).getTime())} negAge=${Date.now() - neg3}ms`);
           inode.update({ mtimeMs: new Date(cached.lastModified).getTime() });
           return inode;
         }
@@ -19745,6 +19775,7 @@ var ZenFSGitee = (() => {
           const mtimeStr = new TextDecoder().decode(sidecarBytes).trim();
           const mtimeMs = Number(mtimeStr);
           if (!isNaN(mtimeMs) && mtimeMs > 0) {
+            mtimeLog(`stat RESULT path=${path} source=sidecar-read mtime=${fmtMT(mtimeMs)} raw=${JSON.stringify(mtimeStr)} cached=${this.contentCache.has(sidecarPath)}`);
             inode.update({ mtimeMs });
             if (currentSha) {
               const mtimeEntry = { sha: currentSha, lastModified: new Date(mtimeMs).toISOString(), fromSidecar: true };
@@ -19754,6 +19785,7 @@ var ZenFSGitee = (() => {
             return inode;
           }
         } catch {
+          mtimeLog(`stat SIDECAR-MISS path=${path} sidecar=${sidecarPath} \u2192 commit-fallback`);
           this.noSidecarCache.set(path, Date.now());
         }
       }
@@ -19763,11 +19795,12 @@ var ZenFSGitee = (() => {
           const mtimeEntry = { sha: currentSha, lastModified: commit.date, fromSidecar: false };
           this.mtimeCache.set(path, mtimeEntry);
           this._persistMtime(path, mtimeEntry);
-          console.log("[DIAG-GITEE] stat step3 COMMIT-FALLBACK", path, "commitDate=", commit.date, "=> mtime=", new Date(commit.date).getTime());
+          mtimeLog(`stat RESULT path=${path} source=commit-fallback commitDate=${commit.date} mtime=${fmtMT(new Date(commit.date).getTime())}`);
           inode.update({ mtimeMs: new Date(commit.date).getTime() });
           return inode;
         }
       }
+      mtimeLog(`stat RESULT path=${path} source=inode-default(no-cache,no-commit)`);
       return inode;
     }
     // -----------------------------------------------------------------------
@@ -19801,8 +19834,10 @@ var ZenFSGitee = (() => {
       const sidecarContent = new TextEncoder().encode(String(mtimeMs));
       const contentUnchanged = await this.isContentUnchanged(path, content);
       const existingDataSha = this.shaCache.get(path);
+      const willWriteData = !contentUnchanged || !existingDataSha;
+      mtimeLog(`write PLAN path=${path} mtime=${fmtMT(mtimeMs)} bytes=${content.length} contentUnchanged=${contentUnchanged} hasRemoteSha=${!!existingDataSha} data=${willWriteData ? "PUT" : "SKIP"}`);
       let newDataSha;
-      if (!contentUnchanged || !existingDataSha) {
+      if (willWriteData) {
         newDataSha = existingDataSha ? await this.api.updateFile(path, content, existingDataSha, `Update ${path} (mtime=${mtimeMs})`) : await this.api.createFile(path, content, `Create ${path} (mtime=${mtimeMs})`);
       }
       this.contentCache.set(path, content);
@@ -19815,6 +19850,8 @@ var ZenFSGitee = (() => {
         const existingSidecarSha = this.shaCache.get(sidecarPath);
         const cachedSidecarContent = this.contentCache.get(sidecarPath);
         const sidecarUnchanged = !!(existingSidecarSha && cachedSidecarContent && bytesEqual(cachedSidecarContent, sidecarContent));
+        const cachedSidecarStr = cachedSidecarContent ? new TextDecoder().decode(cachedSidecarContent).trim() : null;
+        mtimeLog(`write SIDECAR path=${sidecarPath} new=${String(mtimeMs)} cached=${cachedSidecarStr === null ? "none" : JSON.stringify(cachedSidecarStr)} hasSha=${!!existingSidecarSha} unchanged=${sidecarUnchanged} action=${sidecarUnchanged ? "SKIP" : existingSidecarSha ? "PUT(update)" : "PUT(create)"}`);
         if (!sidecarUnchanged) {
           let newSidecarSha;
           if (existingSidecarSha) {
@@ -19841,6 +19878,7 @@ var ZenFSGitee = (() => {
         this.mtimeCache.set(path, entry);
         this._persistMtime(path, entry);
       }
+      mtimeLog(`write DONE path=${path} mtime=${fmtMT(mtimeMs)} dataSha=${this.shaCache.get(path) ?? "none"} sidecarValue=${String(mtimeMs)} mtimeCache.fromSidecar=${this.mtimeCache.get(path)?.fromSidecar} noSidecarCache.has=${this.noSidecarCache.has(path)}`);
       diagLog(
         "writeFileWithMtime DONE",
         path,

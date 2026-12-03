@@ -6,6 +6,44 @@ import { GiteeAPI } from './gitee-api.js';
 import { createLogger } from '@richard432/localstorage-logger';
 const log = createLogger('GiteeFS');
 /**
+ * mtime 诊断日志 — 独立开关，默认关闭：
+ *   localStorage.setItem('debug:mtime:GiteeFS', '1')
+ * Node 环境：DEBUG_MTIME_GITEEFS=1
+ * 只输出两类信息：stat() 的 mtime 来源、writeFileWithMtime() 实际写了什么（以及是否被跳过）。
+ */
+const MTIME_DEBUG_KEY = 'debug:mtime:GiteeFS';
+function mtimeLogEnabled() {
+    try {
+        if (typeof localStorage !== 'undefined' && localStorage) {
+            const v = localStorage.getItem(MTIME_DEBUG_KEY);
+            if (v === null) {
+                localStorage.setItem(MTIME_DEBUG_KEY, '0');
+                return false;
+            }
+            return v === '1';
+        }
+    }
+    catch {
+        /* ignore */
+    }
+    try {
+        if (typeof process !== 'undefined' && process.env)
+            return process.env.DEBUG_MTIME_GITEEFS === '1';
+    }
+    catch {
+        /* ignore */
+    }
+    return false;
+}
+/** 渲染成 `1796298565123@2026-12-03T11:49:25.123Z`。 */
+function fmtMT(ms) {
+    return Number.isFinite(ms) ? `${ms}@${new Date(ms).toISOString()}` : String(ms);
+}
+function mtimeLog(...args) {
+    if (mtimeLogEnabled())
+        console.log('[mtime:GiteeFS]', ...args);
+}
+/**
  * Verbose writeFileWithMtime diagnostic. Hidden by default — enable with:
  *   localStorage.setItem('debug:verbose:GiteeFS', '1')
  */
@@ -710,7 +748,11 @@ export class GiteeFS extends IndexFS {
         if (this.options.useCommitTimeAsMtime) {
             const commit = await this.api.getLastCommit(path).catch(() => null);
             if (commit) {
+                mtimeLog(`stat RESULT path=${path} source=commit(useCommitTimeAsMtime) mtime=${fmtMT(new Date(commit.date).getTime())}`);
                 inode.update({ mtimeMs: new Date(commit.date).getTime() });
+            }
+            else {
+                mtimeLog(`stat RESULT path=${path} source=inode-default(commit-lookup-failed)`);
             }
             return inode;
         }
@@ -727,13 +769,15 @@ export class GiteeFS extends IndexFS {
         if (cached && cached.sha === currentSha) {
             const neg2 = this.noSidecarCache.get(path);
             const negFresh = neg2 !== undefined && Date.now() - neg2 <= NO_SIDECAR_TTL_MS;
-            console.log('[DIAG-GITEE] stat step1', path, 'fromSidecar=', cached.fromSidecar, 'noSidecarFresh=', negFresh, 'cachedMtime=', cached.lastModified);
+            mtimeLog(`stat step1 cache path=${path} fromSidecar=${cached.fromSidecar} noSidecarFresh=${negFresh} cachedMtime=${fmtMT(new Date(cached.lastModified).getTime())}`);
             if (cached.fromSidecar) {
+                mtimeLog(`stat RESULT path=${path} source=sidecar-cache mtime=${fmtMT(new Date(cached.lastModified).getTime())}`);
                 inode.update({ mtimeMs: new Date(cached.lastModified).getTime() });
                 return inode;
             }
             const neg = this.noSidecarCache.get(path);
             if (neg !== undefined && Date.now() - neg <= NO_SIDECAR_TTL_MS) {
+                mtimeLog(`stat RESULT path=${path} source=commit-cache(no-sidecar) mtime=${fmtMT(new Date(cached.lastModified).getTime())} negAge=${Date.now() - neg}ms`);
                 inode.update({ mtimeMs: new Date(cached.lastModified).getTime() });
                 return inode;
             }
@@ -763,6 +807,7 @@ export class GiteeFS extends IndexFS {
                 const mtimeStr = new TextDecoder().decode(sidecarBytes).trim();
                 const mtimeMs = Number(mtimeStr);
                 if (!isNaN(mtimeMs) && mtimeMs > 0) {
+                    mtimeLog(`stat RESULT path=${path} source=sidecar-read mtime=${fmtMT(mtimeMs)} raw=${JSON.stringify(mtimeStr)} cached=${this.contentCache.has(sidecarPath)}`);
                     inode.update({ mtimeMs });
                     if (currentSha) {
                         const mtimeEntry = { sha: currentSha, lastModified: new Date(mtimeMs).toISOString(), fromSidecar: true };
@@ -775,6 +820,7 @@ export class GiteeFS extends IndexFS {
             }
             catch {
                 // 404 / network error — no sidecar (yet). Remember it briefly.
+                mtimeLog(`stat SIDECAR-MISS path=${path} sidecar=${sidecarPath} → commit-fallback`);
                 this.noSidecarCache.set(path, Date.now());
             }
         }
@@ -790,11 +836,12 @@ export class GiteeFS extends IndexFS {
                 const mtimeEntry = { sha: currentSha, lastModified: commit.date, fromSidecar: false };
                 this.mtimeCache.set(path, mtimeEntry);
                 this._persistMtime(path, mtimeEntry);
-                console.log('[DIAG-GITEE] stat step3 COMMIT-FALLBACK', path, 'commitDate=', commit.date, '=> mtime=', new Date(commit.date).getTime());
+                mtimeLog(`stat RESULT path=${path} source=commit-fallback commitDate=${commit.date} mtime=${fmtMT(new Date(commit.date).getTime())}`);
                 inode.update({ mtimeMs: new Date(commit.date).getTime() });
                 return inode;
             }
         }
+        mtimeLog(`stat RESULT path=${path} source=inode-default(no-cache,no-commit)`);
         return inode;
     }
     // -----------------------------------------------------------------------
@@ -842,11 +889,13 @@ export class GiteeFS extends IndexFS {
         //    mtime is still carried by the sidecar written in step 2.
         const contentUnchanged = await this.isContentUnchanged(path, content);
         const existingDataSha = this.shaCache.get(path);
+        const willWriteData = !contentUnchanged || !existingDataSha;
+        mtimeLog(`write PLAN path=${path} mtime=${fmtMT(mtimeMs)} bytes=${content.length} contentUnchanged=${contentUnchanged} hasRemoteSha=${!!existingDataSha} data=${willWriteData ? 'PUT' : 'SKIP'}`);
         let newDataSha;
         // Skip the data write only when the content is unchanged AND the file
         // already exists remotely (shaCache has its blob SHA). A brand-new file
         // with a coincidentally-cached identical buffer must still be created.
-        if (!contentUnchanged || !existingDataSha) {
+        if (willWriteData) {
             newDataSha = existingDataSha
                 ? await this.api.updateFile(path, content, existingDataSha, `Update ${path} (mtime=${mtimeMs})`)
                 : await this.api.createFile(path, content, `Create ${path} (mtime=${mtimeMs})`);
@@ -869,6 +918,8 @@ export class GiteeFS extends IndexFS {
             // 幂等：远端 sidecar 已是同一内容 → 零写入（不再产生一次空 commit）。
             const sidecarUnchanged = !!(existingSidecarSha && cachedSidecarContent
                 && bytesEqual(cachedSidecarContent, sidecarContent));
+            const cachedSidecarStr = cachedSidecarContent ? new TextDecoder().decode(cachedSidecarContent).trim() : null;
+            mtimeLog(`write SIDECAR path=${sidecarPath} new=${String(mtimeMs)} cached=${cachedSidecarStr === null ? 'none' : JSON.stringify(cachedSidecarStr)} hasSha=${!!existingSidecarSha} unchanged=${sidecarUnchanged} action=${sidecarUnchanged ? 'SKIP' : existingSidecarSha ? 'PUT(update)' : 'PUT(create)'}`);
             if (!sidecarUnchanged) {
                 let newSidecarSha;
                 if (existingSidecarSha) {
@@ -904,6 +955,7 @@ export class GiteeFS extends IndexFS {
             this.mtimeCache.set(path, entry);
             this._persistMtime(path, entry);
         }
+        mtimeLog(`write DONE path=${path} mtime=${fmtMT(mtimeMs)} dataSha=${this.shaCache.get(path) ?? 'none'} sidecarValue=${String(mtimeMs)} mtimeCache.fromSidecar=${this.mtimeCache.get(path)?.fromSidecar} noSidecarCache.has=${this.noSidecarCache.has(path)}`);
         diagLog('writeFileWithMtime DONE', path, 'mtimeMs=', mtimeMs, 'mtimeCache.fromSidecar=', this.mtimeCache.get(path)?.fromSidecar, 'noSidecarCache.has=', this.noSidecarCache.has(path));
     }
     /**
