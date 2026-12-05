@@ -196,11 +196,22 @@ export declare class GiteeFS extends IndexFS {
      */
     private ensureSha;
     /**
-     * Override base `writeFile` so an optional `{ mtime }` option is forwarded
-     * to `write()` and persisted in the `.mtime` sidecar. This is what makes
-     * cross-backend mtime preservation actually take effect when the sync
-     * engine writes through `writeFile({ mtime })` (e.g. via CachedFileSystem
-     * + adapter), not only through `writeFileWithMtime`.
+     * 整份替换：一次 Contents API 调用写入**完整**内容（契约 §3.1）。
+     *
+     * 不能退化成 `write(path, buf, 0)`：`write` 是 offset 语义，会用
+     * `Math.max(existing.length, offset + data.length)` 合并（见上方 `write()`），
+     * 内容变短时旧尾巴留在远端。同实例因为 `touch({size})` 把 inode 改小、
+     * `read` 又按 `stat.size` 截取，所以看不出来；冷启动 / 另一实例重新从远端
+     * 拉取时才暴露成"新内容 + 旧尾巴"。
+     *
+     * 远端不需要预先建目录（Git 没有目录对象，`mkdir()` 也不写 `.keep`，Contents
+     * API 会隐式创建前缀），但本地索引必须登记，否则 `readdir` / `stat` 看不到
+     * 刚写完的文件（该事故见上方 `write()` 里的注释）。
+     */
+    private replaceFile;
+    /**
+     * Override base `writeFile`: 整份替换 + 可选 `{ mtime }` 持久化到 `.mtime`
+     * sidecar（跨后端同步靠它，而不是 Gitee 的提交时间）。
      */
     writeFile(path: string, data: string | Uint8Array, options?: any): Promise<void>;
     writeFileSync(path: string, data: string | Uint8Array, options?: any): void;

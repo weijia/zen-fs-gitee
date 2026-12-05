@@ -899,19 +899,94 @@ export class GiteeFS extends IndexFS {
         return undefined;
     }
     /**
-     * Override base `writeFile` so an optional `{ mtime }` option is forwarded
-     * to `write()` and persisted in the `.mtime` sidecar. This is what makes
-     * cross-backend mtime preservation actually take effect when the sync
-     * engine writes through `writeFile({ mtime })` (e.g. via CachedFileSystem
-     * + adapter), not only through `writeFileWithMtime`.
+     * 整份替换：一次 Contents API 调用写入**完整**内容（契约 §3.1）。
+     *
+     * 不能退化成 `write(path, buf, 0)`：`write` 是 offset 语义，会用
+     * `Math.max(existing.length, offset + data.length)` 合并（见上方 `write()`），
+     * 内容变短时旧尾巴留在远端。同实例因为 `touch({size})` 把 inode 改小、
+     * `read` 又按 `stat.size` 截取，所以看不出来；冷启动 / 另一实例重新从远端
+     * 拉取时才暴露成"新内容 + 旧尾巴"。
+     *
+     * 远端不需要预先建目录（Git 没有目录对象，`mkdir()` 也不写 `.keep`，Contents
+     * API 会隐式创建前缀），但本地索引必须登记，否则 `readdir` / `stat` 看不到
+     * 刚写完的文件（该事故见上方 `write()` 里的注释）。
+     */
+    async replaceFile(path, data, mtimeMs) {
+        const source = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+        // 永远拷贝一份：调用方可能复用同一个 buffer，而 @zenfs/core 的写入路径
+        // 会对它做 `transfer()`（detach 原 ArrayBuffer）。
+        const content = new Uint8Array(source);
+        const effectiveMtime = mtimeMs ?? Date.now();
+        // Gitee 不能存 0 字节 → 远端用 `\n` 占位；索引按真实长度报 0（契约 §3.5）。
+        const remoteContent = content.length === 0
+            ? new TextEncoder().encode('\n')
+            : content;
+        // 必须在 `_ensureIndexEntry` 之前判断：登记之后 `index.has()` 恒为真。
+        const existedInIndex = this.index.has(path);
+        const previous = this.contentCache.get(path);
+        this.lastLocalMutationAt = Date.now();
+        this._ensureParentDirs(path);
+        this._ensureIndexEntry(path, { size: content.length, mtimeMs: effectiveMtime });
+        // 只有确信远端已有该路径时才探测 sha：冷缓存下对已存在路径走 POST 会被
+        // Gitee 以 400「文件名已存在」拒绝（`createFile` 内部虽有回退，但要多一轮）。
+        const knownSha = this.shaCache.get(path)
+            ?? (existedInIndex ? await this.ensureSha(path) : undefined);
+        // 内容与远端完全一致（只改了 mtime）→ 不产生空 commit。
+        if (!(knownSha && previous && bytesEqual(previous, remoteContent))) {
+            const newSha = knownSha
+                ? await this.api.updateFile(path, remoteContent, knownSha, `Update ${path}`)
+                : await this.api.createFile(path, remoteContent, `Create ${path}`);
+            this.shaCache.set(path, newSha);
+            this._persistSha(path, newSha);
+        }
+        this.contentCache.set(path, remoteContent);
+        this._persistContent(path, remoteContent);
+        if (!this.options.useCommitTimeAsMtime) {
+            await this.writeMtimeSidecar(path, effectiveMtime);
+        }
+        // 目录里现在有真实文件，遗留的 `.keep`（旧版急切占位符）已过期。
+        if (path !== '.keep' && !sidecarToDataPath(path)) {
+            await this.dropKeepPlaceholder(path);
+        }
+    }
+    /**
+     * Override base `writeFile`: 整份替换 + 可选 `{ mtime }` 持久化到 `.mtime`
+     * sidecar（跨后端同步靠它，而不是 Gitee 的提交时间）。
      */
     async writeFile(path, data, options) {
-        const buf = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-        await this.write(path, buf, 0, options?.mtime);
+        await this.replaceFile(path, data, options?.mtime);
     }
     writeFileSync(path, data, options) {
-        const buf = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-        this.writeSync(path, buf, 0, options?.mtime);
+        const source = typeof data === 'string' ? new TextEncoder().encode(data) : data;
+        const content = new Uint8Array(source);
+        const effectiveMtime = options?.mtime ?? Date.now();
+        const remoteContent = content.length === 0
+            ? new TextEncoder().encode('\n')
+            : content;
+        const previous = this.contentCache.get(path);
+        const sha = this.shaCache.get(path);
+        const baseName = path.slice(path.lastIndexOf('/') + 1);
+        const isMetaPath = isMetadataSidecarToDelete(baseName);
+        this.lastLocalMutationAt = Date.now();
+        this._ensureParentDirs(path);
+        this._ensureIndexEntry(path, { size: content.length, mtimeMs: effectiveMtime });
+        this.contentCache.set(path, remoteContent);
+        this._persistContent(path, remoteContent);
+        this._queue((async () => {
+            // 内容一致（只改 mtime）→ 跳过数据文件，别产生空 commit。
+            if (sha && previous && bytesEqual(previous, remoteContent))
+                return;
+            // 元数据路径冷缓存下先探测 sha，避免 POST 撞已存在文件。
+            const effectiveSha = sha ?? (isMetaPath ? await this.ensureSha(path) : undefined);
+            const newSha = effectiveSha
+                ? await this.api.updateFile(path, remoteContent, effectiveSha, `Update ${path}`)
+                : await this.api.createFile(path, remoteContent, `Create ${path}`);
+            this.shaCache.set(path, newSha);
+            this._persistSha(path, newSha);
+        })().catch(() => { }));
+        if (!this.options.useCommitTimeAsMtime) {
+            this.writeMtimeSidecarSync(path, effectiveMtime);
+        }
     }
     // --- Sync ---
     async sync() {

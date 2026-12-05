@@ -19871,19 +19871,77 @@ var ZenFSGitee = (() => {
       return void 0;
     }
     /**
-     * Override base `writeFile` so an optional `{ mtime }` option is forwarded
-     * to `write()` and persisted in the `.mtime` sidecar. This is what makes
-     * cross-backend mtime preservation actually take effect when the sync
-     * engine writes through `writeFile({ mtime })` (e.g. via CachedFileSystem
-     * + adapter), not only through `writeFileWithMtime`.
+     * 整份替换：一次 Contents API 调用写入**完整**内容（契约 §3.1）。
+     *
+     * 不能退化成 `write(path, buf, 0)`：`write` 是 offset 语义，会用
+     * `Math.max(existing.length, offset + data.length)` 合并（见上方 `write()`），
+     * 内容变短时旧尾巴留在远端。同实例因为 `touch({size})` 把 inode 改小、
+     * `read` 又按 `stat.size` 截取，所以看不出来；冷启动 / 另一实例重新从远端
+     * 拉取时才暴露成"新内容 + 旧尾巴"。
+     *
+     * 远端不需要预先建目录（Git 没有目录对象，`mkdir()` 也不写 `.keep`，Contents
+     * API 会隐式创建前缀），但本地索引必须登记，否则 `readdir` / `stat` 看不到
+     * 刚写完的文件（该事故见上方 `write()` 里的注释）。
+     */
+    async replaceFile(path, data, mtimeMs) {
+      const source = typeof data === "string" ? new TextEncoder().encode(data) : data;
+      const content = new Uint8Array(source);
+      const effectiveMtime = mtimeMs ?? Date.now();
+      const remoteContent = content.length === 0 ? new TextEncoder().encode("\n") : content;
+      const existedInIndex = this.index.has(path);
+      const previous = this.contentCache.get(path);
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: content.length, mtimeMs: effectiveMtime });
+      const knownSha = this.shaCache.get(path) ?? (existedInIndex ? await this.ensureSha(path) : void 0);
+      if (!(knownSha && previous && bytesEqual(previous, remoteContent))) {
+        const newSha = knownSha ? await this.api.updateFile(path, remoteContent, knownSha, `Update ${path}`) : await this.api.createFile(path, remoteContent, `Create ${path}`);
+        this.shaCache.set(path, newSha);
+        this._persistSha(path, newSha);
+      }
+      this.contentCache.set(path, remoteContent);
+      this._persistContent(path, remoteContent);
+      if (!this.options.useCommitTimeAsMtime) {
+        await this.writeMtimeSidecar(path, effectiveMtime);
+      }
+      if (path !== ".keep" && !sidecarToDataPath(path)) {
+        await this.dropKeepPlaceholder(path);
+      }
+    }
+    /**
+     * Override base `writeFile`: 整份替换 + 可选 `{ mtime }` 持久化到 `.mtime`
+     * sidecar（跨后端同步靠它，而不是 Gitee 的提交时间）。
      */
     async writeFile(path, data, options) {
-      const buf = typeof data === "string" ? new TextEncoder().encode(data) : data;
-      await this.write(path, buf, 0, options?.mtime);
+      await this.replaceFile(path, data, options?.mtime);
     }
     writeFileSync(path, data, options) {
-      const buf = typeof data === "string" ? new TextEncoder().encode(data) : data;
-      this.writeSync(path, buf, 0, options?.mtime);
+      const source = typeof data === "string" ? new TextEncoder().encode(data) : data;
+      const content = new Uint8Array(source);
+      const effectiveMtime = options?.mtime ?? Date.now();
+      const remoteContent = content.length === 0 ? new TextEncoder().encode("\n") : content;
+      const previous = this.contentCache.get(path);
+      const sha = this.shaCache.get(path);
+      const baseName = path.slice(path.lastIndexOf("/") + 1);
+      const isMetaPath = isMetadataSidecarToDelete(baseName);
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: content.length, mtimeMs: effectiveMtime });
+      this.contentCache.set(path, remoteContent);
+      this._persistContent(path, remoteContent);
+      this._queue(
+        (async () => {
+          if (sha && previous && bytesEqual(previous, remoteContent)) return;
+          const effectiveSha = sha ?? (isMetaPath ? await this.ensureSha(path) : void 0);
+          const newSha = effectiveSha ? await this.api.updateFile(path, remoteContent, effectiveSha, `Update ${path}`) : await this.api.createFile(path, remoteContent, `Create ${path}`);
+          this.shaCache.set(path, newSha);
+          this._persistSha(path, newSha);
+        })().catch(() => {
+        })
+      );
+      if (!this.options.useCommitTimeAsMtime) {
+        this.writeMtimeSidecarSync(path, effectiveMtime);
+      }
     }
     // --- Sync ---
     async sync() {
