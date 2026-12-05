@@ -565,18 +565,6 @@ export class GiteeFS extends IndexFS {
 	}
 
 	/**
-	 * Force the index to be re-read from the remote, bypassing the TTL.
-	 *
-	 * Use this at an explicit sync boundary (e.g. before judging tombstones);
-	 * `readdir` / `stat` / `exists` only probe on a TTL, they never block on a
-	 * full tree fetch of their own.
-	 */
-	async refresh(): Promise<void> {
-		this.lastFreshCheckAt = 0;
-		await this._ensureFresh();
-	}
-
-	/**
 	 * Preload all file contents into memory cache.
 	 * This enables synchronous reads.
 	 *
