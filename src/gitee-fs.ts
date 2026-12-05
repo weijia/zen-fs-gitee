@@ -774,25 +774,6 @@ export class GiteeFS extends IndexFS {
 
 	// --- Write ---
 
-	/**
-	 * Async whole-file read.
-	 *
-	 * `read()` is the primitive `open()` builds on; this is the flat convenience
-	 * form other components call directly. zen-fs-config's tombstone reader
-	 * (`readTombstonesFromFs`) does `fs.readFile(path)` on the replica instance,
-	 * so a backend without it cannot hand over `.meta/tombstones/*.json` at all:
-	 * every read fails, the failure is swallowed per-file, and remote tombstones
-	 * silently never merge.
-	 */
-	async readFile(path: string): Promise<Uint8Array> {
-		const cached = this.contentCache.get(path);
-		if (cached) return cached;
-		const data = new Uint8Array(await this.api.getRaw(path));
-		this.contentCache.set(path, data);
-		this._persistContent(path, data);
-		return data;
-	}
-
 	async write(path: string, data: Uint8Array, offset: number, mtimeMs?: number): Promise<void> {
 		// Capture the previously cached content BEFORE we overwrite it — it is the
 		// remote's current content, used to detect "content unchanged" below.
