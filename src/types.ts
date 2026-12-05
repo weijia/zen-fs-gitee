@@ -22,6 +22,15 @@ export interface GiteeOptions {
 	 */
 	useCommitTimeAsMtime?: boolean;
 	/**
+	 * How long (ms) the in-memory index may be served before a freshness probe.
+	 *
+	 * `readdir` / `stat` / `exists` answer from the index, which is built once at
+	 * `init()`. On each read, if this TTL has elapsed, the backend asks the remote
+	 * for the branch head SHA (one cheap request) and re-reads the tree only if it
+	 * moved. Defaults to `5000`. Set to `0` to probe on every read.
+	 */
+	indexTtlMs?: number;
+	/**
 	 * If true, disables preloading file contents into memory cache.
 	 * Sync reads will throw `EAGAIN` until the file is explicitly read asynchronously.
 	 */

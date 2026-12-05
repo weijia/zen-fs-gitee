@@ -47,6 +47,19 @@ export declare class GiteeFS extends IndexFS {
     private pending;
     private options;
     private initialized;
+    /** Timestamp (ms) of the last freshness probe. See `_ensureFresh()`. */
+    private lastFreshCheckAt;
+    /** In-flight freshness probe, so concurrent readers share one round-trip. */
+    private refreshPromise;
+    /**
+     * Timestamp (ms) of the last local mutation (write / remove).
+     *
+     * A tree fetched while a local write was in flight may predate that write, so
+     * using it to prune the index would drop a path that the remote does have.
+     * `_reconcileIndexFromTree()` skips pruning in that window and lets the next
+     * cycle catch up.
+     */
+    private lastLocalMutationAt;
     /** Last known commit SHA of the configured branch (baseline for shouldSync). */
     private lastCommitSha;
     /** Persists shaCache (path → blob SHA) across page reloads. */
@@ -95,6 +108,61 @@ export declare class GiteeFS extends IndexFS {
      */
     init(): Promise<void>;
     /**
+     * Register (or refresh) an index entry for `path`.
+     *
+     * `Index` extends `Map`, so `set()` is side-effect free; the hazard is the
+     * opposite one: replacing a live `Inode` object would strand any `File`
+     * handle still pointing at the old one. `Inode.update()` deliberately skips
+     * `ino` / `data` (`@zenfs/core` internal/inode.js), i.e. it is the sanctioned
+     * way to change metadata without changing identity. So: update in place when
+     * the entry exists, allocate a fresh one only when it does not.
+     */
+    private _ensureIndexEntry;
+    /**
+     * Make sure every ancestor of `path` exists in the index as a directory.
+     *
+     * `Index.directoryEntries()` throws ENOENT when the directory's own inode is
+     * missing — registering `/a/b.txt` alone would still make `readdir('/a')`
+     * fail. Gitee creates directories implicitly when a file is committed, so any
+     * ancestor of a real file legitimately exists.
+     */
+    private _ensureParentDirs;
+    /**
+     * Bring the index in line with a freshly fetched tree.
+     *
+     * `tree` is the authoritative description of the remote, so this pass is
+     * where "remote changed" becomes visible to `readdir` / `stat`. It runs in two
+     * directions:
+     *   · add / update — every entry in the tree is registered, and a changed blob
+     *     SHA invalidates the cached content and mtime (mirrors `init()`);
+     *   · prune — index entries with no counterpart in the tree are dropped, which
+     *     is what makes a remote deletion visible.
+     *
+     * Pruning is refused when it would be unsound:
+     *   · `truncated` — the API returned a partial tree, so absence proves nothing;
+     *   · a local mutation landed after `requestedAt` — the tree predates it.
+     * Both cases self-correct on the next cycle.
+     */
+    private _reconcileIndexFromTree;
+    /**
+     * Coalesced freshness probe. Called by the read paths before they answer from
+     * the index.
+     *
+     * One `getLatestCommitSha()` per TTL window: if the branch head moved, the tree
+     * is re-fetched and reconciled; otherwise the existing index is still valid and
+     * nothing else happens. Concurrent callers share the in-flight probe, so a
+     * burst of `stat()`s costs one request.
+     */
+    private _ensureFresh;
+    /**
+     * Force the index to be re-read from the remote, bypassing the TTL.
+     *
+     * Use this at an explicit sync boundary (e.g. before judging tombstones);
+     * `readdir` / `stat` / `exists` only probe on a TTL, they never block on a
+     * full tree fetch of their own.
+     */
+    refresh(): Promise<void>;
+    /**
      * Preload all file contents into memory cache.
      * This enables synchronous reads.
      *
@@ -122,6 +190,17 @@ export declare class GiteeFS extends IndexFS {
     unlink(path: string): Promise<void>;
     read(path: string, buffer: Uint8Array, start: number, end: number): Promise<void>;
     readSync(path: string, buffer: Uint8Array, start: number, end: number): void;
+    /**
+     * Async whole-file read.
+     *
+     * `read()` is the primitive `open()` builds on; this is the flat convenience
+     * form other components call directly. zen-fs-config's tombstone reader
+     * (`readTombstonesFromFs`) does `fs.readFile(path)` on the replica instance,
+     * so a backend without it cannot hand over `.meta/tombstones/*.json` at all:
+     * every read fails, the failure is swallowed per-file, and remote tombstones
+     * silently never merge.
+     */
+    readFile(path: string): Promise<Uint8Array>;
     write(path: string, data: Uint8Array, offset: number, mtimeMs?: number): Promise<void>;
     writeSync(path: string, data: Uint8Array, offset: number, mtimeMs?: number): void;
     /** Write/update the `.mtime` sidecar for a file (async). */

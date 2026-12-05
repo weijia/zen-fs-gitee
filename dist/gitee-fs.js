@@ -68,6 +68,19 @@ import { mtimePathFor, sidecarToDataPath, shaHash, isMetadataSidecarToDelete, is
 /** TTL (ms) for the negative cache of "path has no .mtime sidecar" — avoids 404 storms. */
 const NO_SIDECAR_TTL_MS = 10 * 60 * 1000;
 /**
+ * Default TTL (ms) of the index freshness probe.
+ *
+ * The in-memory `Index` is the only thing `readdir` / `stat` / `exists` look at,
+ * so without a probe the instance keeps answering from the state captured at
+ * `init()` — forever. A probe is one cheap `HEAD`-equivalent call
+ * (`getLatestCommitSha`); the full tree is only re-fetched when the branch head
+ * actually moved. Readers coalesce through `_ensureFresh()`.
+ *
+ * Set `indexTtlMs: 0` to probe on every read (tests), or a larger value to trade
+ * freshness for fewer requests.
+ */
+const DEFAULT_INDEX_TTL_MS = 5_000;
+/**
  * A ZenFS backend for Gitee repositories.
  *
  * Implements the `FileSystem` interface by mapping file operations
@@ -92,6 +105,19 @@ export class GiteeFS extends IndexFS {
     pending = Promise.resolve();
     options;
     initialized = false;
+    /** Timestamp (ms) of the last freshness probe. See `_ensureFresh()`. */
+    lastFreshCheckAt = 0;
+    /** In-flight freshness probe, so concurrent readers share one round-trip. */
+    refreshPromise = null;
+    /**
+     * Timestamp (ms) of the last local mutation (write / remove).
+     *
+     * A tree fetched while a local write was in flight may predate that write, so
+     * using it to prune the index would drop a path that the remote does have.
+     * `_reconcileIndexFromTree()` skips pruning in that window and lets the next
+     * cycle catch up.
+     */
+    lastLocalMutationAt = 0;
     /** Last known commit SHA of the configured branch (baseline for shouldSync). */
     lastCommitSha = null;
     // --- IndexedDB persistence for internal caches ---
@@ -309,6 +335,185 @@ export class GiteeFS extends IndexFS {
         //    tree already fetched in step 2 — no extra getTree API call.
         void this.deleteMetadataSidecars('/', tree).catch(() => { });
         this.initialized = true;
+        this.lastFreshCheckAt = Date.now();
+    }
+    // -------------------------------------------------------------------------
+    // Index maintenance
+    //
+    // `Index` is the single source of truth for `readdir` / `stat` / `exists`
+    // (`IndexFS.readdir` is `Object.keys(this.index.directoryEntries(path))`).
+    // It is therefore *not* a read cache — a stale entry is indistinguishable
+    // from a fact, and every consumer downstream treats it as one. Keeping it in
+    // step with the remote is this section's entire job.
+    // -------------------------------------------------------------------------
+    /**
+     * Register (or refresh) an index entry for `path`.
+     *
+     * `Index` extends `Map`, so `set()` is side-effect free; the hazard is the
+     * opposite one: replacing a live `Inode` object would strand any `File`
+     * handle still pointing at the old one. `Inode.update()` deliberately skips
+     * `ino` / `data` (`@zenfs/core` internal/inode.js), i.e. it is the sanctioned
+     * way to change metadata without changing identity. So: update in place when
+     * the entry exists, allocate a fresh one only when it does not.
+     */
+    _ensureIndexEntry(path, opts = {}) {
+        const existing = this.index.get(path);
+        if (existing) {
+            existing.update({ size: opts.size, mtimeMs: opts.mtimeMs });
+            return existing;
+        }
+        const id = this.index._alloc();
+        const inode = new Inode({
+            ino: id,
+            data: id + 1,
+            mode: opts.isDir ? S_IFDIR | 0o755 : S_IFREG | 0o644,
+            size: opts.size || 0,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            atimeMs: Date.now(),
+            mtimeMs: opts.mtimeMs || Date.now(),
+            ctimeMs: Date.now(),
+            birthtimeMs: Date.now(),
+        });
+        this.index.set(path, inode);
+        return inode;
+    }
+    /**
+     * Make sure every ancestor of `path` exists in the index as a directory.
+     *
+     * `Index.directoryEntries()` throws ENOENT when the directory's own inode is
+     * missing — registering `/a/b.txt` alone would still make `readdir('/a')`
+     * fail. Gitee creates directories implicitly when a file is committed, so any
+     * ancestor of a real file legitimately exists.
+     */
+    _ensureParentDirs(path) {
+        const parts = path.split('/').filter(Boolean);
+        let current = '';
+        for (let i = 0; i < parts.length - 1; i++) {
+            current += '/' + parts[i];
+            if (!this.index.has(current))
+                this._ensureIndexEntry(current, { isDir: true });
+        }
+    }
+    /**
+     * Bring the index in line with a freshly fetched tree.
+     *
+     * `tree` is the authoritative description of the remote, so this pass is
+     * where "remote changed" becomes visible to `readdir` / `stat`. It runs in two
+     * directions:
+     *   · add / update — every entry in the tree is registered, and a changed blob
+     *     SHA invalidates the cached content and mtime (mirrors `init()`);
+     *   · prune — index entries with no counterpart in the tree are dropped, which
+     *     is what makes a remote deletion visible.
+     *
+     * Pruning is refused when it would be unsound:
+     *   · `truncated` — the API returned a partial tree, so absence proves nothing;
+     *   · a local mutation landed after `requestedAt` — the tree predates it.
+     * Both cases self-correct on the next cycle.
+     */
+    _reconcileIndexFromTree(tree, requestedAt, truncated) {
+        const present = new Set(['/']);
+        for (const item of tree) {
+            const path = '/' + item.path;
+            const isDir = item.type === 'tree';
+            present.add(path);
+            if (!isDir && sidecarToDataPath(item.path)) {
+                // Internal `.mtime` sidecar: tracked in shaCache for atomic deletes,
+                // never exposed through the index (same rule as init()).
+                this.shaCache.set(path, item.sha);
+                continue;
+            }
+            this._ensureParentDirs(path);
+            this._ensureIndexEntry(path, {
+                isDir,
+                size: isDir ? undefined : item.size || 0,
+            });
+            if (isDir)
+                continue;
+            const oldSha = this.shaCache.get(path);
+            if (oldSha === item.sha)
+                continue;
+            this.shaCache.set(path, item.sha);
+            if (oldSha) {
+                // Content changed underneath us — drop every cached answer.
+                this.contentCache.delete(path);
+                this._deleteContent(path);
+                this.mtimeCache.delete(path);
+                this._deleteMtime(path);
+            }
+        }
+        if (truncated)
+            return;
+        if (this.lastLocalMutationAt >= requestedAt)
+            return;
+        for (const path of [...this.index.keys()]) {
+            if (present.has(path))
+                continue;
+            this.index.delete(path);
+        }
+        for (const path of [...this.shaCache.keys()]) {
+            if (present.has(path))
+                continue;
+            if (sidecarToDataPath(path))
+                continue; // sidecars are not in `present`
+            this.shaCache.delete(path);
+            this.contentCache.delete(path);
+            this.mtimeCache.delete(path);
+            this._deleteSha(path);
+            this._deleteContent(path);
+            this._deleteMtime(path);
+        }
+    }
+    /**
+     * Coalesced freshness probe. Called by the read paths before they answer from
+     * the index.
+     *
+     * One `getLatestCommitSha()` per TTL window: if the branch head moved, the tree
+     * is re-fetched and reconciled; otherwise the existing index is still valid and
+     * nothing else happens. Concurrent callers share the in-flight probe, so a
+     * burst of `stat()`s costs one request.
+     */
+    async _ensureFresh() {
+        const ttl = this.options.indexTtlMs ?? DEFAULT_INDEX_TTL_MS;
+        if (Date.now() - this.lastFreshCheckAt < ttl)
+            return;
+        if (this.refreshPromise)
+            return this.refreshPromise;
+        this.lastFreshCheckAt = Date.now();
+        this.refreshPromise = (async () => {
+            try {
+                const head = await this.api.getLatestCommitSha();
+                if (!head)
+                    return;
+                if (head === this.lastCommitSha)
+                    return;
+                const requestedAt = Date.now();
+                const tree = await this.api.getTree(true);
+                this._reconcileIndexFromTree(tree, requestedAt, this.api.lastTreeTruncated);
+                this.lastCommitSha = head;
+                this.commitShaStore.set('lastCommitSha', head).catch(() => { });
+            }
+            catch {
+                // Network hiccup: keep answering from the current index and retry on
+                // the next window. A failed probe must not break reads.
+            }
+            finally {
+                this.refreshPromise = null;
+            }
+        })();
+        return this.refreshPromise;
+    }
+    /**
+     * Force the index to be re-read from the remote, bypassing the TTL.
+     *
+     * Use this at an explicit sync boundary (e.g. before judging tombstones);
+     * `readdir` / `stat` / `exists` only probe on a TTL, they never block on a
+     * full tree fetch of their own.
+     */
+    async refresh() {
+        this.lastFreshCheckAt = 0;
+        await this._ensureFresh();
     }
     /**
      * Preload all file contents into memory cache.
@@ -386,6 +591,7 @@ export class GiteeFS extends IndexFS {
     }
     // --- Remove ---
     async remove(path) {
+        this.lastLocalMutationAt = Date.now();
         const sidecarPath = mtimePathFor(path);
         const dataSha = this.shaCache.get(path);
         const sidecarSha = this.shaCache.get(sidecarPath);
@@ -420,6 +626,7 @@ export class GiteeFS extends IndexFS {
         await this.dropKeepIfDirBecameEmpty(path);
     }
     removeSync(path) {
+        this.lastLocalMutationAt = Date.now();
         const sidecarPath = mtimePathFor(path);
         const dataSha = this.shaCache.get(path);
         const sidecarSha = this.shaCache.get(sidecarPath);
@@ -492,6 +699,25 @@ export class GiteeFS extends IndexFS {
         }
     }
     // --- Write ---
+    /**
+     * Async whole-file read.
+     *
+     * `read()` is the primitive `open()` builds on; this is the flat convenience
+     * form other components call directly. zen-fs-config's tombstone reader
+     * (`readTombstonesFromFs`) does `fs.readFile(path)` on the replica instance,
+     * so a backend without it cannot hand over `.meta/tombstones/*.json` at all:
+     * every read fails, the failure is swallowed per-file, and remote tombstones
+     * silently never merge.
+     */
+    async readFile(path) {
+        const cached = this.contentCache.get(path);
+        if (cached)
+            return cached;
+        const data = new Uint8Array(await this.api.getRaw(path));
+        this.contentCache.set(path, data);
+        this._persistContent(path, data);
+        return data;
+    }
     async write(path, data, offset, mtimeMs) {
         // Capture the previously cached content BEFORE we overwrite it — it is the
         // remote's current content, used to detect "content unchanged" below.
@@ -510,10 +736,13 @@ export class GiteeFS extends IndexFS {
         // time, making the sync engine re-PUT content-identical files every
         // cycle (see DESIGN.md §4).
         const effectiveMtime = mtimeMs ?? Date.now();
-        const inode = this.index.get(path);
-        if (inode) {
-            inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
-        }
+        // A path we just wrote must exist in the index — `readdir` / `stat` /
+        // `exists` answer from there, and `remove()` has always done the mirror
+        // image (`index.delete`). Registering only when the entry already exists
+        // is what made a just-written file invisible to its own writer.
+        this.lastLocalMutationAt = Date.now();
+        this._ensureParentDirs(path);
+        this._ensureIndexEntry(path, { size: writeContent.length, mtimeMs: effectiveMtime });
         const baseName = path.slice(path.lastIndexOf('/') + 1);
         const isMetaPath = isMetadataSidecarToDelete(baseName);
         // 写 sidecar / 元数据前先预热 shaCache：冷缓存下对远端已存在的路径
@@ -568,10 +797,9 @@ export class GiteeFS extends IndexFS {
         this._persistContent(path, writeContent);
         // Preserve the source's real mtime (fall back to now). See DESIGN.md §4.
         const effectiveMtime = mtimeMs ?? Date.now();
-        const inode = this.index.get(path);
-        if (inode) {
-            inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
-        }
+        this.lastLocalMutationAt = Date.now();
+        this._ensureParentDirs(path);
+        this._ensureIndexEntry(path, { size: writeContent.length, mtimeMs: effectiveMtime });
         const sha = this.shaCache.get(path);
         const baseName = path.slice(path.lastIndexOf('/') + 1);
         const isMetaPath = isMetadataSidecarToDelete(baseName);
@@ -738,6 +966,9 @@ export class GiteeFS extends IndexFS {
      * calls for unchanged files.
      */
     async stat(path) {
+        // `stat` (and therefore `exists`) answers from the index, so it must not
+        // answer from an index the remote has moved past. TTL-coalesced probe.
+        await this._ensureFresh();
         const inode = await super.stat(path);
         // Only enrich mtime for regular files
         if ((inode.mode & S_IFREG) !== S_IFREG)
@@ -1026,8 +1257,15 @@ export class GiteeFS extends IndexFS {
      */
     async createSnapshot(root, filter) {
         try {
+            const requestedAt = Date.now();
             const tree = await this.api.getTree(true);
             const snapshot = new Map();
+            // This is the one place that reliably sees the whole remote, once per
+            // sync cycle, so it is also where the index is brought up to date.
+            // Doing it here (rather than only on read) means a sync cycle leaves the
+            // instance self-consistent: readdir and createSnapshot agree afterwards,
+            // instead of describing two different worlds.
+            this._reconcileIndexFromTree(tree, requestedAt, this.api.lastTreeTruncated);
             // First pass: index mtime sidecars (data path → sidecar path).
             // sidecarToDataPath() returns non-null only for `.filename.mtime`
             // files, so it doubles as a reliable sidecar detector (unlike
@@ -1211,6 +1449,9 @@ export class GiteeFS extends IndexFS {
     // calling mkdir on the target (not by syncing the placeholder).
     // ---------------------------------------------------------------------
     async readdir(path) {
+        // Same reasoning as stat(): the listing is derived from the index, so the
+        // index has to be at least as fresh as the TTL promises.
+        await this._ensureFresh();
         const names = await super.readdir(path);
         // Hide backend-internal metadata from directory listings:
         //   · `.keep` — empty-directory placeholder;

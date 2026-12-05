@@ -54,6 +54,15 @@ export declare class GiteeAPI {
     get fellBackToDefaultBranch(): boolean;
     /** True when an empty repository was bootstrapped with an initial commit. */
     get autoInitializedEmptyRepo(): boolean;
+    /**
+     * Whether the most recent `getTree()` returned a *partial* tree.
+     *
+     * Gitee sets `truncated: true` when the recursive listing exceeds its limit.
+     * The flag is surfaced separately instead of dropping the entries, because a
+     * partial tree still answers "what exists" for the paths it does contain —
+     * what it must never be used for is concluding that a path is *gone*.
+     */
+    lastTreeTruncated: boolean;
     private static httpStatus;
     /**
      * The tree endpoint returns 404 both for "repo missing/no permission" and

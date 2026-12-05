@@ -18735,6 +18735,15 @@ var ZenFSGitee = (() => {
     get autoInitializedEmptyRepo() {
       return this.autoInitialized;
     }
+    /**
+     * Whether the most recent `getTree()` returned a *partial* tree.
+     *
+     * Gitee sets `truncated: true` when the recursive listing exceeds its limit.
+     * The flag is surfaced separately instead of dropping the entries, because a
+     * partial tree still answers "what exists" for the paths it does contain —
+     * what it must never be used for is concluding that a path is *gone*.
+     */
+    lastTreeTruncated = false;
     static httpStatus(err2) {
       const msg = err2 instanceof Error ? err2.message : String(err2);
       const match = /Gitee API (\d+)/.exec(msg);
@@ -18847,17 +18856,20 @@ var ZenFSGitee = (() => {
     // -----------------------------------------------------------------------
     async getTree(recursive = true) {
       const treePath = (branch) => `/repos/${this.owner}/${this.repo}/git/trees/${branch}?recursive=${recursive ? 1 : 0}`;
+      const read2 = async (branch) => {
+        const data = await this.request(treePath(branch));
+        this.lastTreeTruncated = Boolean(data?.truncated);
+        return data?.tree || [];
+      };
       try {
-        const data = await this.request(treePath(this.currentBranch));
-        return data.tree || [];
+        return await read2(this.currentBranch);
       } catch (err2) {
         if (_GiteeAPI.httpStatus(err2) !== 404) throw err2;
         const state = await this.readRepoState();
         if (state.branchCount === 0) {
           await this.initializeEmptyRepository(state.defaultBranch);
           try {
-            const data = await this.request(treePath(this.currentBranch));
-            return data.tree || [];
+            return await read2(this.currentBranch);
           } catch (retryErr) {
             if (_GiteeAPI.httpStatus(retryErr) === 404) {
               throw new Error(
@@ -18871,8 +18883,7 @@ var ZenFSGitee = (() => {
         if (defaultBranch && defaultBranch !== this.branch) {
           log2.log(`\u6307\u5B9A\u5206\u652F '${this.branch}' \u4E0D\u5B58\u5728\uFF0C\u5DF2\u56DE\u843D\u5230\u9ED8\u8BA4\u5206\u652F '${defaultBranch}'`);
           this.resolvedBranch = defaultBranch;
-          const data = await this.request(treePath(defaultBranch));
-          return data.tree || [];
+          return await read2(defaultBranch);
         }
         log2.log(
           `\u6307\u5B9A\u5206\u652F '${this.branch}' \u4E0D\u5B58\u5728\uFF0C\u4E14\u6CA1\u6709\u53EF\u7528\u7684\u9ED8\u8BA4\u5206\u652F\uFF08\u4ED3\u5E93\u672A\u8FD4\u56DE default_branch\uFF09\uFF0C\u4FDD\u7559\u539F\u59CB\u9519\u8BEF`
@@ -19171,6 +19182,7 @@ var ZenFSGitee = (() => {
     }
   }
   var NO_SIDECAR_TTL_MS = 10 * 60 * 1e3;
+  var DEFAULT_INDEX_TTL_MS = 5e3;
   var GiteeFS = class extends IndexFS {
     api;
     /**
@@ -19190,6 +19202,19 @@ var ZenFSGitee = (() => {
     pending = Promise.resolve();
     options;
     initialized = false;
+    /** Timestamp (ms) of the last freshness probe. See `_ensureFresh()`. */
+    lastFreshCheckAt = 0;
+    /** In-flight freshness probe, so concurrent readers share one round-trip. */
+    refreshPromise = null;
+    /**
+     * Timestamp (ms) of the last local mutation (write / remove).
+     *
+     * A tree fetched while a local write was in flight may predate that write, so
+     * using it to prune the index would drop a path that the remote does have.
+     * `_reconcileIndexFromTree()` skips pruning in that window and lets the next
+     * cycle catch up.
+     */
+    lastLocalMutationAt = 0;
     /** Last known commit SHA of the configured branch (baseline for shouldSync). */
     lastCommitSha = null;
     // --- IndexedDB persistence for internal caches ---
@@ -19394,6 +19419,167 @@ var ZenFSGitee = (() => {
       void this.deleteMetadataSidecars("/", tree).catch(() => {
       });
       this.initialized = true;
+      this.lastFreshCheckAt = Date.now();
+    }
+    // -------------------------------------------------------------------------
+    // Index maintenance
+    //
+    // `Index` is the single source of truth for `readdir` / `stat` / `exists`
+    // (`IndexFS.readdir` is `Object.keys(this.index.directoryEntries(path))`).
+    // It is therefore *not* a read cache — a stale entry is indistinguishable
+    // from a fact, and every consumer downstream treats it as one. Keeping it in
+    // step with the remote is this section's entire job.
+    // -------------------------------------------------------------------------
+    /**
+     * Register (or refresh) an index entry for `path`.
+     *
+     * `Index` extends `Map`, so `set()` is side-effect free; the hazard is the
+     * opposite one: replacing a live `Inode` object would strand any `File`
+     * handle still pointing at the old one. `Inode.update()` deliberately skips
+     * `ino` / `data` (`@zenfs/core` internal/inode.js), i.e. it is the sanctioned
+     * way to change metadata without changing identity. So: update in place when
+     * the entry exists, allocate a fresh one only when it does not.
+     */
+    _ensureIndexEntry(path, opts = {}) {
+      const existing = this.index.get(path);
+      if (existing) {
+        existing.update({ size: opts.size, mtimeMs: opts.mtimeMs });
+        return existing;
+      }
+      const id = this.index._alloc();
+      const inode = new Inode({
+        ino: id,
+        data: id + 1,
+        mode: opts.isDir ? S_IFDIR | 493 : S_IFREG | 420,
+        size: opts.size || 0,
+        uid: 0,
+        gid: 0,
+        nlink: 1,
+        atimeMs: Date.now(),
+        mtimeMs: opts.mtimeMs || Date.now(),
+        ctimeMs: Date.now(),
+        birthtimeMs: Date.now()
+      });
+      this.index.set(path, inode);
+      return inode;
+    }
+    /**
+     * Make sure every ancestor of `path` exists in the index as a directory.
+     *
+     * `Index.directoryEntries()` throws ENOENT when the directory's own inode is
+     * missing — registering `/a/b.txt` alone would still make `readdir('/a')`
+     * fail. Gitee creates directories implicitly when a file is committed, so any
+     * ancestor of a real file legitimately exists.
+     */
+    _ensureParentDirs(path) {
+      const parts = path.split("/").filter(Boolean);
+      let current = "";
+      for (let i = 0; i < parts.length - 1; i++) {
+        current += "/" + parts[i];
+        if (!this.index.has(current)) this._ensureIndexEntry(current, { isDir: true });
+      }
+    }
+    /**
+     * Bring the index in line with a freshly fetched tree.
+     *
+     * `tree` is the authoritative description of the remote, so this pass is
+     * where "remote changed" becomes visible to `readdir` / `stat`. It runs in two
+     * directions:
+     *   · add / update — every entry in the tree is registered, and a changed blob
+     *     SHA invalidates the cached content and mtime (mirrors `init()`);
+     *   · prune — index entries with no counterpart in the tree are dropped, which
+     *     is what makes a remote deletion visible.
+     *
+     * Pruning is refused when it would be unsound:
+     *   · `truncated` — the API returned a partial tree, so absence proves nothing;
+     *   · a local mutation landed after `requestedAt` — the tree predates it.
+     * Both cases self-correct on the next cycle.
+     */
+    _reconcileIndexFromTree(tree, requestedAt, truncated) {
+      const present = /* @__PURE__ */ new Set(["/"]);
+      for (const item of tree) {
+        const path = "/" + item.path;
+        const isDir = item.type === "tree";
+        present.add(path);
+        if (!isDir && sidecarToDataPath(item.path)) {
+          this.shaCache.set(path, item.sha);
+          continue;
+        }
+        this._ensureParentDirs(path);
+        this._ensureIndexEntry(path, {
+          isDir,
+          size: isDir ? void 0 : item.size || 0
+        });
+        if (isDir) continue;
+        const oldSha = this.shaCache.get(path);
+        if (oldSha === item.sha) continue;
+        this.shaCache.set(path, item.sha);
+        if (oldSha) {
+          this.contentCache.delete(path);
+          this._deleteContent(path);
+          this.mtimeCache.delete(path);
+          this._deleteMtime(path);
+        }
+      }
+      if (truncated) return;
+      if (this.lastLocalMutationAt >= requestedAt) return;
+      for (const path of [...this.index.keys()]) {
+        if (present.has(path)) continue;
+        this.index.delete(path);
+      }
+      for (const path of [...this.shaCache.keys()]) {
+        if (present.has(path)) continue;
+        if (sidecarToDataPath(path)) continue;
+        this.shaCache.delete(path);
+        this.contentCache.delete(path);
+        this.mtimeCache.delete(path);
+        this._deleteSha(path);
+        this._deleteContent(path);
+        this._deleteMtime(path);
+      }
+    }
+    /**
+     * Coalesced freshness probe. Called by the read paths before they answer from
+     * the index.
+     *
+     * One `getLatestCommitSha()` per TTL window: if the branch head moved, the tree
+     * is re-fetched and reconciled; otherwise the existing index is still valid and
+     * nothing else happens. Concurrent callers share the in-flight probe, so a
+     * burst of `stat()`s costs one request.
+     */
+    async _ensureFresh() {
+      const ttl = this.options.indexTtlMs ?? DEFAULT_INDEX_TTL_MS;
+      if (Date.now() - this.lastFreshCheckAt < ttl) return;
+      if (this.refreshPromise) return this.refreshPromise;
+      this.lastFreshCheckAt = Date.now();
+      this.refreshPromise = (async () => {
+        try {
+          const head = await this.api.getLatestCommitSha();
+          if (!head) return;
+          if (head === this.lastCommitSha) return;
+          const requestedAt = Date.now();
+          const tree = await this.api.getTree(true);
+          this._reconcileIndexFromTree(tree, requestedAt, this.api.lastTreeTruncated);
+          this.lastCommitSha = head;
+          this.commitShaStore.set("lastCommitSha", head).catch(() => {
+          });
+        } catch {
+        } finally {
+          this.refreshPromise = null;
+        }
+      })();
+      return this.refreshPromise;
+    }
+    /**
+     * Force the index to be re-read from the remote, bypassing the TTL.
+     *
+     * Use this at an explicit sync boundary (e.g. before judging tombstones);
+     * `readdir` / `stat` / `exists` only probe on a TTL, they never block on a
+     * full tree fetch of their own.
+     */
+    async refresh() {
+      this.lastFreshCheckAt = 0;
+      await this._ensureFresh();
     }
     /**
      * Preload all file contents into memory cache.
@@ -19452,6 +19638,7 @@ var ZenFSGitee = (() => {
     }
     // --- Remove ---
     async remove(path) {
+      this.lastLocalMutationAt = Date.now();
       const sidecarPath = mtimePathFor(path);
       const dataSha = this.shaCache.get(path);
       const sidecarSha = this.shaCache.get(sidecarPath);
@@ -19475,6 +19662,7 @@ var ZenFSGitee = (() => {
       await this.dropKeepIfDirBecameEmpty(path);
     }
     removeSync(path) {
+      this.lastLocalMutationAt = Date.now();
       const sidecarPath = mtimePathFor(path);
       const dataSha = this.shaCache.get(path);
       const sidecarSha = this.shaCache.get(sidecarPath);
@@ -19549,6 +19737,24 @@ var ZenFSGitee = (() => {
       }
     }
     // --- Write ---
+    /**
+     * Async whole-file read.
+     *
+     * `read()` is the primitive `open()` builds on; this is the flat convenience
+     * form other components call directly. zen-fs-config's tombstone reader
+     * (`readTombstonesFromFs`) does `fs.readFile(path)` on the replica instance,
+     * so a backend without it cannot hand over `.meta/tombstones/*.json` at all:
+     * every read fails, the failure is swallowed per-file, and remote tombstones
+     * silently never merge.
+     */
+    async readFile(path) {
+      const cached = this.contentCache.get(path);
+      if (cached) return cached;
+      const data = new Uint8Array(await this.api.getRaw(path));
+      this.contentCache.set(path, data);
+      this._persistContent(path, data);
+      return data;
+    }
     async write(path, data, offset, mtimeMs) {
       const previous = this.contentCache.get(path);
       let existing = previous || new Uint8Array(0);
@@ -19558,10 +19764,9 @@ var ZenFSGitee = (() => {
       merged.set(data, offset);
       const writeContent = merged.length === 0 ? new TextEncoder().encode("\n") : merged;
       const effectiveMtime = mtimeMs ?? Date.now();
-      const inode = this.index.get(path);
-      if (inode) {
-        inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
-      }
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: writeContent.length, mtimeMs: effectiveMtime });
       const baseName = path.slice(path.lastIndexOf("/") + 1);
       const isMetaPath = isMetadataSidecarToDelete(baseName);
       const sha = this.shaCache.get(path) ?? (isMetaPath ? await this.ensureSha(path) : void 0);
@@ -19596,10 +19801,9 @@ var ZenFSGitee = (() => {
       this.contentCache.set(path, writeContent);
       this._persistContent(path, writeContent);
       const effectiveMtime = mtimeMs ?? Date.now();
-      const inode = this.index.get(path);
-      if (inode) {
-        inode.update({ mtimeMs: effectiveMtime, size: writeContent.length });
-      }
+      this.lastLocalMutationAt = Date.now();
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: writeContent.length, mtimeMs: effectiveMtime });
       const sha = this.shaCache.get(path);
       const baseName = path.slice(path.lastIndexOf("/") + 1);
       const isMetaPath = isMetadataSidecarToDelete(baseName);
@@ -19732,6 +19936,7 @@ var ZenFSGitee = (() => {
      * calls for unchanged files.
      */
     async stat(path) {
+      await this._ensureFresh();
       const inode = await super.stat(path);
       if ((inode.mode & S_IFREG) !== S_IFREG) return inode;
       const currentSha = this.shaCache.get(path);
@@ -19955,8 +20160,10 @@ var ZenFSGitee = (() => {
      */
     async createSnapshot(root, filter) {
       try {
+        const requestedAt = Date.now();
         const tree = await this.api.getTree(true);
         const snapshot = /* @__PURE__ */ new Map();
+        this._reconcileIndexFromTree(tree, requestedAt, this.api.lastTreeTruncated);
         const sidecarByData = /* @__PURE__ */ new Map();
         for (const item of tree) {
           if (item.type === "tree") continue;
@@ -20075,6 +20282,7 @@ var ZenFSGitee = (() => {
     // calling mkdir on the target (not by syncing the placeholder).
     // ---------------------------------------------------------------------
     async readdir(path) {
+      await this._ensureFresh();
       const names = await super.readdir(path);
       return names.filter((n) => n !== ".keep" && !n.endsWith(".mtime"));
     }
@@ -20347,7 +20555,8 @@ var ZenFSGitee = (() => {
       repo: { type: "string", required: true },
       branch: { type: "string", required: false },
       baseUrl: { type: "string", required: false },
-      useCommitTimeAsMtime: { type: "boolean", required: false }
+      useCommitTimeAsMtime: { type: "boolean", required: false },
+      indexTtlMs: { type: "number", required: false }
     },
     isAvailable() {
       return typeof globalThis.fetch === "function";

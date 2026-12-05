@@ -79,6 +79,15 @@ export class GiteeAPI {
     get autoInitializedEmptyRepo() {
         return this.autoInitialized;
     }
+    /**
+     * Whether the most recent `getTree()` returned a *partial* tree.
+     *
+     * Gitee sets `truncated: true` when the recursive listing exceeds its limit.
+     * The flag is surfaced separately instead of dropping the entries, because a
+     * partial tree still answers "what exists" for the paths it does contain —
+     * what it must never be used for is concluding that a path is *gone*.
+     */
+    lastTreeTruncated = false;
     static httpStatus(err) {
         const msg = err instanceof Error ? err.message : String(err);
         const match = /Gitee API (\d+)/.exec(msg);
@@ -201,9 +210,16 @@ export class GiteeAPI {
     // -----------------------------------------------------------------------
     async getTree(recursive = true) {
         const treePath = (branch) => `/repos/${this.owner}/${this.repo}/git/trees/${branch}?recursive=${recursive ? 1 : 0}`;
+        // Every exit path must leave `lastTreeTruncated` describing the tree it
+        // actually returned — a stale flag would either block pruning forever or
+        // (worse) authorise pruning against a partial tree.
+        const read = async (branch) => {
+            const data = await this.request(treePath(branch));
+            this.lastTreeTruncated = Boolean(data?.truncated);
+            return data?.tree || [];
+        };
         try {
-            const data = await this.request(treePath(this.currentBranch));
-            return data.tree || [];
+            return await read(this.currentBranch);
         }
         catch (err) {
             if (GiteeAPI.httpStatus(err) !== 404)
@@ -213,8 +229,7 @@ export class GiteeAPI {
                 // Empty repository: bootstrap it once, then read the freshly created tree.
                 await this.initializeEmptyRepository(state.defaultBranch);
                 try {
-                    const data = await this.request(treePath(this.currentBranch));
-                    return data.tree || [];
+                    return await read(this.currentBranch);
                 }
                 catch (retryErr) {
                     if (GiteeAPI.httpStatus(retryErr) === 404) {
@@ -227,8 +242,7 @@ export class GiteeAPI {
             if (defaultBranch && defaultBranch !== this.branch) {
                 log.log(`指定分支 '${this.branch}' 不存在，已回落到默认分支 '${defaultBranch}'`);
                 this.resolvedBranch = defaultBranch;
-                const data = await this.request(treePath(defaultBranch));
-                return data.tree || [];
+                return await read(defaultBranch);
             }
             log.log(`指定分支 '${this.branch}' 不存在，且没有可用的默认分支（仓库未返回 default_branch），保留原始错误`);
             throw err;

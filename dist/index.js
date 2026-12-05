@@ -10,6 +10,7 @@ const _Gitee = {
         branch: { type: 'string', required: false },
         baseUrl: { type: 'string', required: false },
         useCommitTimeAsMtime: { type: 'boolean', required: false },
+        indexTtlMs: { type: 'number', required: false },
     },
     isAvailable() {
         return typeof globalThis.fetch === 'function';
