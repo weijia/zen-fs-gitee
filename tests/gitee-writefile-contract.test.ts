@@ -251,6 +251,36 @@ describe('mtime 与索引登记', () => {
 		expect((await fs.stat('/a/b/c.txt') as any).size).toBe(4);
 	});
 
+	it('writeFileWithMtime 写新目录新路径：索引登记齐全，同实例立刻可见', async () => {
+		const api = new FakeGiteeApi();
+		const fs = await makeFS(api, 'contract-with-mtime-new');
+		const mtime = 1700000000456;
+
+		await fs.writeFileWithMtime('/n1/n2/new.txt', 'mtime-body', mtime);
+
+		expect(api.readText('/n1/n2/new.txt')).toBe('mtime-body');
+		// 同实例：父目录、文件本身都必须在本地索引里，否则 readdir 抛 ENOENT。
+		expect(await fs.readdir('/n1')).toContain('n2');
+		expect(await fs.readdir('/n1/n2')).toContain('new.txt');
+		const st: any = await fs.stat('/n1/n2/new.txt');
+		expect(st.size).toBe(10);
+		expect(st.mtimeMs).toBe(mtime);
+	});
+
+	it('writeFileWithMtime 也整份替换：写短内容不留尾巴', async () => {
+		const api = new FakeGiteeApi();
+		api.seed('/contract/wfm.txt', 'A'.repeat(120));
+		const fs = await makeFS(api, 'contract-with-mtime-shrink');
+
+		await fs.writeFileWithMtime('/contract/wfm.txt', 'B'.repeat(11), 1700000000789);
+
+		expect(api.byteLength('/contract/wfm.txt')).toBe(11);
+		expect(api.readText('/contract/wfm.txt')).toBe('B'.repeat(11));
+		const reader = await makeFS(api, 'contract-with-mtime-shrink-b');
+		const bytes = await readAll(reader, '/contract/wfm.txt');
+		expect(new TextDecoder().decode(bytes)).toBe('B'.repeat(11));
+	});
+
 	it('内容完全一致只改 mtime：不产生多余的数据文件提交', async () => {
 		const api = new FakeGiteeApi();
 		api.seed('/contract/same.txt', 'same');

@@ -1340,11 +1340,12 @@ export class GiteeFS extends IndexFS {
 			log.warn(`writeFileWithMtime: refusing to write nested mtime sidecar for ${path} (already a .mtime sidecar)`);
 		}
 
-		// 4. Update inode with the specified mtime
-		const inode = this.index.get(path);
-		if (inode) {
-			inode.update({ mtimeMs, size: content.length });
-		}
+		// 4. Register / update the inode.
+		//    必须走 `_ensureIndexEntry`（而不是 `index.get()` + 存在才 update）：
+		//    新路径写完如果不登记，同实例的 `readdir` / `stat` 看不到它 —— 该事故
+		//    在 `write()` 那里已有注释记录。父目录同理，否则 `readdir` 抛 ENOENT。
+		this._ensureParentDirs(path);
+		this._ensureIndexEntry(path, { size: content.length, mtimeMs });
 
 		// 4b. Refresh the data file's mtime cache so the next stat() immediately
 		// sees the real preserved mtime (fromSidecar: true) instead of falling

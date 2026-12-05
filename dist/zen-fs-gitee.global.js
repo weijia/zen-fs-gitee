@@ -20101,10 +20101,8 @@ var ZenFSGitee = (() => {
       } else {
         log3.warn(`writeFileWithMtime: refusing to write nested mtime sidecar for ${path} (already a .mtime sidecar)`);
       }
-      const inode = this.index.get(path);
-      if (inode) {
-        inode.update({ mtimeMs, size: content.length });
-      }
+      this._ensureParentDirs(path);
+      this._ensureIndexEntry(path, { size: content.length, mtimeMs });
       this.noSidecarCache.delete(path);
       const dataSha = this.shaCache.get(path);
       if (dataSha) {
